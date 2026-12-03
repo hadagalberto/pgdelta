@@ -816,6 +816,16 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
         .filter_map(|s| token_after(&normalize(&s.sql), " add constraint ").map(|t| bare_name(&t)))
         .collect();
     let mut validated_columns: BTreeSet<(String, String)> = BTreeSet::new();
+    // Materialized views (re)created by this plan. An index on one of them
+    // is built on a fresh object that nothing reads yet, so it stays in the
+    // transaction right after its view instead of moving to a later
+    // CONCURRENTLY section that would leave the view unindexed (item 8).
+    let created_matviews: BTreeSet<String> = plan
+        .statements()
+        .iter()
+        .filter(|s| normalize(&s.sql).starts_with("create materialized view "))
+        .map(|s| s.object.clone())
+        .collect();
 
     for section in &plan.sections {
         if section.transactional
@@ -965,6 +975,7 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
             if (n.starts_with("create index ") || n.starts_with("create unique index "))
                 && !n.contains(" concurrently ")
                 && !partitioned_index(from, to, &statement.object)
+                && !index_on_created_matview(to, &created_matviews, &statement.object)
             {
                 let mut index = statement.clone();
                 index.sql = insert_concurrently(&statement.sql);
@@ -1075,6 +1086,15 @@ fn catalog_has_constraint(catalog: &Catalog, name: &str) -> bool {
             }
             _ => false,
         })
+}
+
+/// Whether the index `object` (a qualified index name) is on a
+/// materialized view that the plan creates.
+fn index_on_created_matview(to: &Catalog, created: &BTreeSet<String>, object: &str) -> bool {
+    to.indexes.values().any(|index| {
+        crate::naming::qualified(&index.schema, &index.name) == object
+            && created.contains(&crate::naming::qualified(&index.table_schema, &index.table))
+    })
 }
 
 fn partitioned_index(from: &Catalog, to: &Catalog, object: &str) -> bool {

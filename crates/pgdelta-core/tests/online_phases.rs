@@ -209,3 +209,40 @@ fn online_add_not_null_column_is_phased() {
         "the online plan no longer adds a NOT NULL column directly"
     );
 }
+
+// Item 8: an index on a materialized view created by the same plan is
+// built on an object nothing reads yet; it stays in the transaction after
+// its view. An index on a view that already exists still goes CONCURRENTLY
+// (CREATE INDEX docs allow CONCURRENTLY on a materialized view).
+#[test]
+fn online_index_on_new_matview_is_not_concurrent() {
+    let plan = online_plan(
+        "CREATE TABLE t (a int);\
+         CREATE MATERIALIZED VIEW old_mv AS SELECT a FROM t;",
+        "CREATE TABLE t (a int);\
+         CREATE MATERIALIZED VIEW old_mv AS SELECT a FROM t;\
+         CREATE INDEX old_mv_a ON old_mv (a);\
+         CREATE MATERIALIZED VIEW new_mv AS SELECT a FROM t;\
+         CREATE UNIQUE INDEX new_mv_a ON new_mv (a);",
+        &PlanOptions {
+            online: true,
+            ..PlanOptions::default()
+        },
+    );
+    let expected = "BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+
+CREATE MATERIALIZED VIEW \"public\".\"new_mv\" AS SELECT a FROM t;
+
+CREATE UNIQUE INDEX \"new_mv_a\" ON \"public\".\"new_mv\" (\"a\");
+
+COMMIT;
+
+-- Non-transactional section (cannot run inside a transaction block):
+
+SET lock_timeout = '5s';
+
+CREATE INDEX CONCURRENTLY \"old_mv_a\" ON \"public\".\"old_mv\" (\"a\");";
+    assert_eq!(body(&render_sql(&plan)), expected);
+}

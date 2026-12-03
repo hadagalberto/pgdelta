@@ -1,6 +1,6 @@
 -- pgdelta 0.5.0 migration
--- from: <92_matview_indexes/from.sql>
--- to:   <92_matview_indexes/to.sql>
+-- from: <92_matview_unique_index/from.sql>
+-- to:   <92_matview_unique_index/to.sql>
 --
 -- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
 -- statements outside those blocks must run outside a transaction block.
