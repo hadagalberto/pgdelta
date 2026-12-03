@@ -246,3 +246,79 @@ SET lock_timeout = '5s';
 CREATE INDEX CONCURRENTLY \"old_mv_a\" ON \"public\".\"old_mv\" (\"a\");";
     assert_eq!(body(&render_sql(&plan)), expected);
 }
+
+/// 2026-12 review follow-up: the online NOT NULL rewrite adds its own
+/// `CHECK (col IS NOT NULL) NOT VALID` helper and drops it once SET NOT
+/// NULL has used it (PostgreSQL ALTER TABLE, SET NOT NULL: "a valid CHECK
+/// constraint ... proves no NULL can exist, then the table scan is
+/// skipped"). Dropping that helper removes no guarantee the user had: the
+/// column is NOT NULL by then. So it must not be reported as a destructive
+/// `drop-constraint`, or `--fail-on-hazard` fails every such plan.
+#[test]
+fn online_not_null_helper_drop_is_not_a_hazard() {
+    let options = PlanOptions {
+        online: true,
+        ..PlanOptions::default()
+    };
+    for (from, to) in [
+        // SET NOT NULL on an existing column.
+        (
+            "CREATE TABLE t (a int);",
+            "CREATE TABLE t (a int NOT NULL);",
+        ),
+        // ADD COLUMN ... NOT NULL without a default.
+        (
+            "CREATE TABLE t (a int);",
+            "CREATE TABLE t (a int, b int NOT NULL);",
+        ),
+    ] {
+        let plan = online_plan(from, to, &options);
+        let script = render_sql(&plan);
+        let helper = plan
+            .statements()
+            .into_iter()
+            .find(|s| s.sql.contains("DROP CONSTRAINT \"t_"))
+            .unwrap_or_else(|| panic!("the helper DROP CONSTRAINT is missing\n{script}"));
+        assert!(helper.hazards.is_empty(), "{:?}\n{script}", helper.hazards);
+        assert!(
+            plan.statements()
+                .iter()
+                .all(|s| s.hazards.iter().all(|h| h.code != "drop-constraint")),
+            "{script}"
+        );
+    }
+}
+
+/// The exemption is by provenance, not by name: a user constraint whose
+/// name looks exactly like a helper (`t_a_not_null_check`), dropped by the
+/// same plan, is still a destructive drop. The helper then gets another
+/// name (`..._1`) because the name is taken.
+#[test]
+fn user_constraint_named_like_the_helper_is_still_a_hazard() {
+    let plan = online_plan(
+        "CREATE TABLE t (a int, CONSTRAINT t_a_not_null_check CHECK (a > 0));",
+        "CREATE TABLE t (a int NOT NULL);",
+        &PlanOptions {
+            online: true,
+            ..PlanOptions::default()
+        },
+    );
+    let script = render_sql(&plan);
+    let statements = plan.statements();
+    let user_drop = statements
+        .iter()
+        .find(|s| s.sql.ends_with("DROP CONSTRAINT \"t_a_not_null_check\";"))
+        .unwrap_or_else(|| panic!("the user's DROP CONSTRAINT is missing\n{script}"));
+    assert!(
+        user_drop
+            .hazards
+            .iter()
+            .any(|h| h.code == "drop-constraint"),
+        "{script}"
+    );
+    let helper_drop = statements
+        .iter()
+        .find(|s| s.sql.ends_with("DROP CONSTRAINT \"t_a_not_null_check_1\";"))
+        .unwrap_or_else(|| panic!("the helper DROP CONSTRAINT is missing\n{script}"));
+    assert!(helper_drop.hazards.is_empty(), "{script}");
+}

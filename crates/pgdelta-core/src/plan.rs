@@ -60,6 +60,12 @@ pub struct PlanStatement {
     /// Safety hazards attached by [`crate::safety::analyze_plan`]. Empty
     /// when the statement is online-safe.
     pub hazards: Vec<Hazard>,
+    /// `true` when the `--online` rewrite added this statement for its own
+    /// bookkeeping (the temporary `CHECK (col IS NOT NULL)` helper and its
+    /// `DROP CONSTRAINT`), rather than to reach the target schema. Hazard
+    /// analysis exempts the helper's drop: it removes no guarantee the
+    /// schemas have.
+    pub online_helper: bool,
 }
 
 /// A section of the migration script.
@@ -364,6 +370,7 @@ fn plan_impl(
                 object: rename.object,
                 transactional: true,
                 hazards: Vec::new(),
+                online_helper: false,
             },
             after: Vec::new(),
         });
@@ -440,6 +447,7 @@ fn plan_impl(
                         object: qualified(schema, name),
                         transactional: true,
                         hazards: Vec::new(),
+                        online_helper: false,
                     },
                     after,
                 });
@@ -479,6 +487,7 @@ fn plan_impl(
                         object,
                         transactional: true,
                         hazards: Vec::new(),
+                        online_helper: false,
                     },
                     after,
                 });
@@ -675,6 +684,7 @@ fn plan_impl(
                         object: qualified(&pg_type.schema, old_name),
                         transactional: true,
                         hazards: Vec::new(),
+                        online_helper: false,
                     },
                     after: after_drop,
                 });
@@ -852,6 +862,7 @@ fn plan_impl(
                         object: qualified(&index.schema, &index.name),
                         transactional,
                         hazards: Vec::new(),
+                        online_helper: false,
                     },
                     after: Vec::new(),
                 });
@@ -1057,6 +1068,7 @@ fn plan_impl(
                         object: object.clone(),
                         transactional: true,
                         hazards: Vec::new(),
+                        online_helper: false,
                     },
                     after,
                 });
@@ -1353,6 +1365,7 @@ fn node(
             object,
             transactional: true,
             hazards: Vec::new(),
+            online_helper: false,
         },
         after: Vec::new(),
     }

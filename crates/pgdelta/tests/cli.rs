@@ -277,3 +277,30 @@ fn apply_requires_a_live_from_database() {
         "{stderr}"
     );
 }
+
+// 2026-12 review follow-up: an online SET NOT NULL plan drops the helper
+// check it created itself. That drop is not a hazard, so `--fail-on-hazard`
+// must pass (exit 0) for a plan whose only risky step was made online-safe.
+#[test]
+fn online_not_null_plan_passes_fail_on_hazard() {
+    let from = temp_sql("nn-from", "CREATE TABLE t (a int);");
+    let to = temp_sql("nn-to", "CREATE TABLE t (a int NOT NULL);");
+    let output = run(&[
+        "diff",
+        "--from",
+        &from.to_string_lossy(),
+        "--to",
+        &to.to_string_lossy(),
+        "--online",
+        "--json",
+        "--color",
+        "never",
+        "--fail-on-hazard",
+    ]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["summary"]["hazards"], 0, "{json}");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(json.to_string().contains("DROP CONSTRAINT"), "{json}");
+    remove(&from);
+    remove(&to);
+}

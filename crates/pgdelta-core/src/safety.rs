@@ -604,6 +604,13 @@ pub(crate) fn analyze_plan(plan: &mut Plan, from: &Catalog, to: &Catalog) {
     for section in &mut plan.sections {
         for statement in &mut section.statements {
             statement.hazards.clone_from(&analysed[cursor]);
+            if statement.online_helper {
+                // The online rewrite created this constraint itself and drops
+                // it after SET NOT NULL: no guarantee of either schema is lost.
+                statement
+                    .hazards
+                    .retain(|hazard| hazard.code != "drop-constraint");
+            }
             cursor += 1;
         }
     }
@@ -927,13 +934,7 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
                     ),
                     &format!("{table}.{column}"),
                 ));
-                finish.push(validate_statement(
-                    &format!(
-                        "ALTER TABLE {qual} DROP CONSTRAINT {};",
-                        quote_ident(&check)
-                    ),
-                    &object,
-                ));
+                finish.push(helper_drop_statement(&qual, &check, &object));
                 continue;
             }
             if n.contains(" set not null") {
@@ -961,11 +962,9 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
                             &format!("{table}.{check}"),
                         ));
                         finish.push(statement.clone());
-                        finish.push(validate_statement(
-                            &format!(
-                                "ALTER TABLE {qual} DROP CONSTRAINT {};",
-                                quote_ident(&check)
-                            ),
+                        finish.push(helper_drop_statement(
+                            &qual,
+                            &check,
                             &format!("{table}.{check}"),
                         ));
                     }
@@ -1036,7 +1035,18 @@ fn validate_statement(sql: &str, object: &str) -> PlanStatement {
         object: object.to_owned(),
         transactional: true,
         hazards: Vec::new(),
+        online_helper: false,
     }
+}
+
+/// The rewrite's own `DROP CONSTRAINT` for its temporary NOT NULL check.
+fn helper_drop_statement(qual: &str, check: &str, object: &str) -> PlanStatement {
+    let mut statement = validate_statement(
+        &format!("ALTER TABLE {qual} DROP CONSTRAINT {};", quote_ident(check)),
+        object,
+    );
+    statement.online_helper = true;
+    statement
 }
 
 fn insert_not_valid(sql: &str) -> String {
