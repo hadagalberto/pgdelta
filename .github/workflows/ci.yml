@@ -65,7 +65,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install pg_dump 18 (convergence oracle)
+        # The live convergence oracle shells out to `pg_dump --schema-only`
+        # (live_postgres.rs, dump_schema). Pin one client version for every
+        # server in the matrix: pg_dump 18 can dump servers 9.2 and newer.
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y postgresql-client-18; then
+            sudo apt-get install -y postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-client-18
+          fi
+          /usr/lib/postgresql/18/bin/pg_dump --version
       - name: Snapshot, property, parity and live convergence tests
-        # Introspection is in-process (tokio-postgres): no pg_dump binary is
-        # needed. Serial execution keeps throwaway-database creation bounded.
+        # Introspection is in-process (tokio-postgres); the convergence
+        # authority is the pg_dump 18 binary installed above. Serial
+        # execution keeps throwaway-database creation bounded.
+        env:
+          PGDELTA_TEST_PGDUMP: /usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}
         run: cargo test --workspace -- --nocapture --test-threads=1

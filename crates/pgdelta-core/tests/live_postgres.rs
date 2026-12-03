@@ -15,9 +15,18 @@
 //! it. Cases whose `min_pg_version.txt` exceeds the server version are
 //! skipped with a printed reason — never weakened.
 //!
-//! No `pg_dump` binary is needed: introspection is done in-process with
-//! `tokio-postgres`. The databases are created once and emptied between
-//! cases, which keeps the suite fast even on Docker Desktop.
+//! Introspection is done in-process with `tokio-postgres`, but the
+//! convergence authority is an **external `pg_dump` binary** (see
+//! [`dump_schema`]): it must be on `PATH`, or `PGDELTA_TEST_PGDUMP` must name
+//! the command. CI installs `postgresql-client-18` and points the variable at
+//! it, so one client version dumps every server in the 13–18 matrix. The
+//! databases are created once and emptied between cases.
+//!
+//! Connections go through [`pgdelta_core::connect`], so the suite also runs
+//! over TLS when the URL carries `sslmode=require` (one CI matrix entry).
+//!
+//! The case loops collect every failing case and fail once at the end, so a
+//! single broken case cannot hide the result of the cases after it.
 
 #![allow(
     clippy::unwrap_used,
@@ -35,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
 use pgdelta_core::introspect::introspect;
 use pgdelta_core::{SourceSpec, catalog_from_sql, load_catalog_with_shadow_async, plan};
@@ -52,33 +61,55 @@ fn with_database(base: &str, database: &str) -> String {
     format!("{scheme}://{authority}/{database}{query}")
 }
 
-async fn connect_no_tls(url: &str) -> (Client, JoinHandle<()>) {
-    let (client, connection) = tokio_postgres::connect(url, NoTls)
+/// Connects with pgdelta's own connector, which honours `sslmode` in the
+/// URL exactly like the CLI does.
+async fn connect_test(url: &str) -> (Client, JoinHandle<()>) {
+    pgdelta_core::connect(url)
         .await
-        .unwrap_or_else(|error| panic!("connecting to {url}: {error}"));
-    let driver = tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            eprintln!("connection driver ended: {error}");
-        }
-    });
-    (client, driver)
+        .unwrap_or_else(|error| panic!("connecting to the test server: {error}"))
 }
 
 /// Applies SQL statement by statement. Splitting is required because a
 /// multi-statement simple-query message runs in one implicit transaction,
 /// which `CREATE INDEX CONCURRENTLY` forbids (PostgreSQL docs, CREATE INDEX).
-async fn apply_sql(client: &Client, sql: &str, context: &str) {
-    for statement in pgdelta_core::split_sql_statements(sql).expect("splitting SQL") {
-        client
-            .batch_execute(&statement)
-            .await
-            .unwrap_or_else(|error| {
-                let detail = error
-                    .as_db_error()
-                    .map_or_else(|| error.to_string(), |db| db.message().to_owned());
-                panic!("{context}: executing {statement:?}: {detail}");
-            });
+/// Explicit `BEGIN`/`COMMIT` statements are sent as statements of their own
+/// on the same session, so transaction boundaries in a plan are honoured.
+async fn try_apply_sql(client: &Client, sql: &str, context: &str) -> Result<(), String> {
+    let statements = pgdelta_core::split_sql_statements(sql)
+        .map_err(|error| format!("{context}: splitting SQL: {error}"))?;
+    for statement in statements {
+        if let Err(error) = client.batch_execute(&statement).await {
+            let detail = error
+                .as_db_error()
+                .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+            // Leave the session usable for the next case.
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(format!("{context}: executing {statement:?}: {detail}"));
+        }
     }
+    Ok(())
+}
+
+async fn apply_sql(client: &Client, sql: &str, context: &str) {
+    if let Err(message) = try_apply_sql(client, sql, context).await {
+        panic!("{message}");
+    }
+}
+
+/// Fails once, listing every failed case.
+fn report_failures(test: &str, failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "{test}: {} case(s) failed:
+
+{}",
+        failures.len(),
+        failures.join(
+            "
+
+"
+        )
+    );
 }
 
 /// Empties a database between cases: non-default extensions and all user
@@ -325,17 +356,22 @@ fn normalize_for_comparison(catalog: &mut pgdelta_core::Catalog) {
 
 /// Independent convergence oracle: `pg_dump --schema-only` of a database.
 ///
+/// Privileges are dumped (no `--no-privileges`): both databases belong to
+/// the same server and owner, so their ACLs only differ when a migration's
+/// `GRANT`/`REVOKE` statements are wrong (for example a quoted `"PUBLIC"`
+/// that names a role instead of the pseudo-role).
+///
 /// pgdelta's own introspection cannot be the oracle — anything it misses
 /// converges by definition (review finding 9). The command is configurable:
 ///
-/// * default: `pg_dump --schema-only --no-owner --no-privileges {url}`
+/// * default: `pg_dump --schema-only --no-owner {url}`
 /// * Docker Desktop: `PGDELTA_TEST_PGDUMP='docker exec <container> pg_dump
-///   --schema-only --no-owner --no-privileges -U <user> -d {db}'`
+///   --schema-only --no-owner -U <user> -d {db}'`
 ///
 /// `{url}` and `{db}` are substituted from the test database URL.
 fn dump_schema(url: &str, context: &str) -> String {
     let template = std::env::var("PGDELTA_TEST_PGDUMP")
-        .unwrap_or_else(|_| "pg_dump --schema-only --no-owner --no-privileges {url}".to_owned());
+        .unwrap_or_else(|_| "pg_dump --schema-only --no-owner {url}".to_owned());
     let database = url
         .rsplit('/')
         .next()
@@ -371,11 +407,102 @@ fn normalize_dump(text: &str) -> String {
         .join("\n")
 }
 
-/// Renders the remaining differences for an assertion message.
-fn diagnose(after: &pgdelta_core::Catalog, target: &pgdelta_core::Catalog, context: &str) {
-    let planned = plan(after, target, "<actual>", "<expected>").expect("diagnostic plan");
-    let sql = pgdelta_core::plan::render_sql(&planned);
-    panic!("{context}: models differ:\n{sql}");
+/// Converges one case: build `from` and `to`, apply the planned migration
+/// (planned with the case's own options), and compare both `pg_dump`
+/// outputs. Returns a description of the first failure.
+async fn converge_case(
+    case: &common::Case,
+    from_client: &Client,
+    to_client: &Client,
+    from_url: &str,
+    to_url: &str,
+) -> Result<(), String> {
+    reset_database(from_client).await;
+    reset_database(to_client).await;
+    ensure_roles(from_client, &case.from_sql).await;
+    ensure_roles(from_client, &case.to_sql).await;
+    try_apply_sql(
+        from_client,
+        &case.from_sql,
+        &format!("{}: from.sql", case.name),
+    )
+    .await?;
+
+    let from_model = catalog_from_sql(&case.from_sql, "from.sql")
+        .map_err(|error| format!("{}: parsing from.sql: {error}", case.name))?;
+    let to_model = catalog_from_sql(&case.to_sql, "to.sql")
+        .map_err(|error| format!("{}: parsing to.sql: {error}", case.name))?;
+    let planned = case.plan(&from_model, &to_model);
+    try_apply_sql(
+        from_client,
+        &pgdelta_core::plan::render_sql(&planned),
+        &format!("{}: migration", case.name),
+    )
+    .await?;
+
+    try_apply_sql(to_client, &case.to_sql, &format!("{}: to.sql", case.name)).await?;
+
+    let converged = introspect(from_client).await.map_err(|error| {
+        format!(
+            "{}: introspecting the migrated database: {error}",
+            case.name
+        )
+    })?;
+    let target = introspect(to_client)
+        .await
+        .map_err(|error| format!("{}: introspecting the target: {error}", case.name))?;
+    let verification = plan(&converged, &target, "<after>", "<target>")
+        .map_err(|error| format!("{}: verifying: {error}", case.name))?;
+    if !verification.is_empty() {
+        return Err(format!(
+            "{}: models differ:
+{}",
+            case.name,
+            pgdelta_core::plan::render_sql(&verification)
+        ));
+    }
+    // Independent oracle: the two schemas must produce byte-identical
+    // `pg_dump --schema-only` output (privileges included). pgdelta
+    // introspection is only a diagnostic aid, never the convergence
+    // authority.
+    let after_dump = dump_schema(from_url, &case.name);
+    let target_dump = dump_schema(to_url, &case.name);
+    if after_dump != target_dump {
+        return Err(format!(
+            "{}: pg_dump --schema-only convergence failed (migrated vs target):
+{}",
+            case.name,
+            first_difference(&after_dump, &target_dump)
+        ));
+    }
+    Ok(())
+}
+
+/// The first differing line of two dumps, with a little context.
+fn first_difference(left: &str, right: &str) -> String {
+    let left: Vec<&str> = left.lines().collect();
+    let right: Vec<&str> = right.lines().collect();
+    let index = left
+        .iter()
+        .zip(&right)
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| left.len().min(right.len()));
+    let from = index.saturating_sub(3);
+    let show = |lines: &[&str]| {
+        lines[from.min(lines.len())..(index + 4).min(lines.len())].join(
+            "
+",
+        )
+    };
+    format!(
+        "--- migrated (line {}):
+{}
+--- target:
+{}",
+        index + 1,
+        show(&left),
+        show(&right)
+    )
 }
 
 #[tokio::test]
@@ -383,7 +510,7 @@ async fn generated_migration_converges_on_live_postgres() {
     let Some(base) = test_url() else {
         return;
     };
-    let (admin, admin_driver) = connect_no_tls(&base).await;
+    let (admin, admin_driver) = connect_test(&base).await;
     let major = supported_major(&admin).await;
 
     let from_db = run_suffix("pgdelta_from");
@@ -392,9 +519,10 @@ async fn generated_migration_converges_on_live_postgres() {
     create_database(&admin, &to_db).await;
     let from_url = with_database(&base, &from_db);
     let to_url = with_database(&base, &to_db);
-    let (from_client, from_driver) = connect_no_tls(&from_url).await;
-    let (to_client, to_driver) = connect_no_tls(&to_url).await;
+    let (from_client, from_driver) = connect_test(&from_url).await;
+    let (to_client, to_driver) = connect_test(&to_url).await;
 
+    let mut failures = Vec::new();
     for case in common::load_cases() {
         if case.min_pg_version > major {
             eprintln!(
@@ -404,53 +532,12 @@ async fn generated_migration_converges_on_live_postgres() {
             continue;
         }
         println!("converging {}", case.name);
-        reset_database(&from_client).await;
-        reset_database(&to_client).await;
-        ensure_roles(&from_client, &case.from_sql).await;
-        ensure_roles(&from_client, &case.to_sql).await;
-        apply_sql(&from_client, &case.from_sql, &case.name).await;
-
-        let from_model = catalog_from_sql(&case.from_sql, "from.sql").expect("parsing from.sql");
-        let to_model = catalog_from_sql(&case.to_sql, "to.sql").expect("parsing to.sql");
-        let planned = plan(
-            &from_model,
-            &to_model,
-            &format!("<{}/from.sql>", case.name),
-            &format!("<{}/to.sql>", case.name),
-        )
-        .expect("planning the migration");
-        apply_sql(
-            &from_client,
-            &pgdelta_core::plan::render_sql(&planned),
-            &case.name,
-        )
-        .await;
-
-        apply_sql(&to_client, &case.to_sql, &case.name).await;
-
-        let converged = introspect(&from_client).await.unwrap_or_else(|error| {
-            panic!(
-                "introspecting the migrated database for {}: {error}",
-                case.name
-            )
-        });
-        let target = introspect(&to_client)
-            .await
-            .unwrap_or_else(|error| panic!("introspecting the target for {}: {error}", case.name));
-        let verification = plan(&converged, &target, "<after>", "<target>").expect("verifying");
-        if !verification.is_empty() {
-            diagnose(&converged, &target, &case.name);
+        if let Err(message) =
+            converge_case(&case, &from_client, &to_client, &from_url, &to_url).await
+        {
+            println!("FAILED {}", case.name);
+            failures.push(message);
         }
-        // Independent oracle: the two schemas must produce byte-identical
-        // `pg_dump --schema-only` output. pgdelta introspection is only a
-        // diagnostic aid, never the convergence authority.
-        let after_dump = dump_schema(&from_url, &case.name);
-        let target_dump = dump_schema(&to_url, &case.name);
-        assert_eq!(
-            after_dump, target_dump,
-            "{}: pg_dump --schema-only convergence failed (migrated vs target)",
-            case.name
-        );
     }
     drop(from_client);
     from_driver.abort();
@@ -459,6 +546,7 @@ async fn generated_migration_converges_on_live_postgres() {
     drop_database(&admin, &from_db).await;
     drop_database(&admin, &to_db).await;
     admin_driver.abort();
+    report_failures("pg_dump convergence", &failures);
 }
 
 /// Property test whose convergence oracle is `pg_dump --schema-only`.
@@ -471,7 +559,7 @@ async fn rich_generated_migration_converges_with_pgdump_oracle() {
     let Some(base) = test_url() else {
         return;
     };
-    let (admin, admin_driver) = connect_no_tls(&base).await;
+    let (admin, admin_driver) = connect_test(&base).await;
     supported_major(&admin).await;
     let from_db = run_suffix("pgdelta_rich_from");
     let to_db = run_suffix("pgdelta_rich_to");
@@ -479,8 +567,8 @@ async fn rich_generated_migration_converges_with_pgdump_oracle() {
     create_database(&admin, &to_db).await;
     let from_url = with_database(&base, &from_db);
     let to_url = with_database(&base, &to_db);
-    let (from_client, from_driver) = connect_no_tls(&from_url).await;
-    let (to_client, to_driver) = connect_no_tls(&to_url).await;
+    let (from_client, from_driver) = connect_test(&from_url).await;
+    let (to_client, to_driver) = connect_test(&to_url).await;
 
     let strategy = common::any_rich_catalog();
     let mut runner = TestRunner::deterministic();
@@ -532,13 +620,14 @@ async fn sql_file_model_matches_live_model() {
     let Some(base) = test_url() else {
         return;
     };
-    let (admin, admin_driver) = connect_no_tls(&base).await;
+    let (admin, admin_driver) = connect_test(&base).await;
     let major = supported_major(&admin).await;
     let database = run_suffix("pgdelta_parity");
     create_database(&admin, &database).await;
     let url = with_database(&base, &database);
-    let (client, driver) = connect_no_tls(&url).await;
+    let (client, driver) = connect_test(&url).await;
 
+    let mut failures = Vec::new();
     for case in common::load_cases() {
         if case.min_pg_version > major {
             eprintln!(
@@ -562,12 +651,26 @@ async fn sql_file_model_matches_live_model() {
         let mut parsed = parsed;
         normalize_for_comparison(&mut live);
         normalize_for_comparison(&mut parsed);
-        common::assert_equivalent(&live, &parsed, &format!("{}: parity", case.name));
+        let context = format!("{}: parity", case.name);
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::assert_equivalent(&live, &parsed, &context);
+        })) {
+            failures.push(panic_message(&panic, &context));
+        }
     }
     drop(client);
     driver.abort();
     drop_database(&admin, &database).await;
     admin_driver.abort();
+    report_failures("SQL-file/live parity", &failures);
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>, context: &str) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| format!("{context}: assertion failed"))
 }
 
 #[tokio::test]
@@ -575,7 +678,7 @@ async fn shadow_mode_matches_sql_file_model() {
     let Some(base) = test_url() else {
         return;
     };
-    let (admin, admin_driver) = connect_no_tls(&base).await;
+    let (admin, admin_driver) = connect_test(&base).await;
     let major = supported_major(&admin).await;
 
     for case in common::load_cases() {

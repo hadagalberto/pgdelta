@@ -16,6 +16,12 @@
 //! A case may carry a `min_pg_version.txt` file (e.g. `15`) when its SQL
 //! uses syntax newer than PostgreSQL 13: the live-database test skips it
 //! on older servers instead of weakening the assertion.
+//!
+//! A case may also carry an `options.txt` file with planner options, one
+//! per line: `online` enables `--online`, `rename <hint>` adds a
+//! `--rename` hint. Both the offline oracle and the live `pg_dump`
+//! convergence test plan the case with exactly these options, so online and
+//! rename plans are executed against real servers too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -25,7 +31,9 @@ use pgdelta_core::model::{
     Catalog, CheckOption, Column, Index, IndexElem, IndexElemKind, PUBLIC_SCHEMA, PgType,
     PgTypeKind, Routine, RoutineKind, Table, View, Volatility,
 };
-use pgdelta_core::{apply_sql_to, catalog_from_sql, plan};
+use pgdelta_core::{
+    PlanOptions, apply_sql_to, catalog_from_sql, parse_rename_hint, plan_with_options,
+};
 use proptest::prelude::*;
 
 /// One table-driven case.
@@ -39,6 +47,26 @@ pub struct Case {
     /// Minimum PostgreSQL major version the SQL is valid on (1 when the
     /// case carries no gate).
     pub min_pg_version: i32,
+    /// Planner options from `options.txt` (defaults when absent).
+    pub options: PlanOptions,
+}
+
+impl Case {
+    /// Plans this case's migration with its own options.
+    pub fn plan(
+        &self,
+        from: &pgdelta_core::Catalog,
+        to: &pgdelta_core::Catalog,
+    ) -> pgdelta_core::Plan {
+        plan_with_options(
+            from,
+            to,
+            &format!("<{}/from.sql>", self.name),
+            &format!("<{}/to.sql>", self.name),
+            &self.options,
+        )
+        .unwrap_or_else(|error| panic!("{}: planning: {error}", self.name))
+    }
 }
 
 /// The catalog of every case, sorted by name.
@@ -60,12 +88,37 @@ pub fn load_cases() -> Vec<Case> {
             from_sql: std::fs::read_to_string(dir.join("from.sql")).unwrap(),
             to_sql: std::fs::read_to_string(dir.join("to.sql")).unwrap(),
             min_pg_version: read_min_version(&dir),
+            options: read_options(&dir),
         })
         .collect()
 }
 
 pub fn cases_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases")
+}
+
+fn read_options(dir: &Path) -> PlanOptions {
+    let file = dir.join("options.txt");
+    let mut options = PlanOptions::default();
+    if !file.is_file() {
+        return options;
+    }
+    for line in std::fs::read_to_string(&file).unwrap().lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "online" {
+            options.online = true;
+        } else if let Some(hint) = line.strip_prefix("rename ") {
+            options
+                .renames
+                .push(parse_rename_hint(hint.trim()).expect("valid rename hint in options.txt"));
+        } else {
+            panic!("{}: unknown option line {line:?}", file.display());
+        }
+    }
+    options
 }
 
 fn read_min_version(dir: &Path) -> i32 {
@@ -86,13 +139,7 @@ pub fn run_case(case: &Case) -> String {
     let from = catalog_from_sql(&case.from_sql, "from.sql").expect("parsing from.sql");
     let to = catalog_from_sql(&case.to_sql, "to.sql").expect("parsing to.sql");
 
-    let planned = plan(
-        &from,
-        &to,
-        &format!("<{}/from.sql>", case.name),
-        &format!("<{}/to.sql>", case.name),
-    )
-    .expect("planning");
+    let planned = case.plan(&from, &to);
     let script = pgdelta_core::plan::render_sql(&planned);
 
     // Convergence oracle: applying the script to the `from` model must
