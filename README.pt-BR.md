@@ -10,92 +10,202 @@ valida e normaliza o DDL.
 
 Licença MIT. [Read in English](README.md).
 
-## Estado
+## Instalação
 
-Marco 5: além da cobertura de objetos, introspecção ao vivo e análise de
-segurança dos marcos 1–4, o pgdelta agora modela também **modos `STORAGE` de
-coluna** e **restrições de exclusão**, e foi auditado requisito por requisito
-(veja [docs/SPEC-CHECKLIST.md](docs/SPEC-CHECKLIST.md)). Entradas hostis têm
-testes de regressão: SQL malformado, bytes NUL, BOM/CRLF, caminhos do Windows,
-fontes vazias e com 5.000 colunas, e expressões profundamente aninhadas (que
-agora falham limpadamente em vez de estourar a pilha). Os 77 casos de
-snapshot/convergência, paridade com banco ao vivo, testes de propriedade e
-vetores válidos/inválidos continuam passando.
+O pgdelta ainda não é publicado no crates.io. Compile a partir do código-fonte
+com um toolchain Rust (1.88 ou mais recente):
+
+```sh
+# Direto do git
+cargo install --locked --git https://github.com/hadagalberto/pgdelta pgdelta
+
+# Ou a partir de um clone
+git clone https://github.com/hadagalberto/pgdelta && cd pgdelta
+cargo install --locked --path crates/pgdelta
+```
+
+Quando houver releases publicadas, binários prontos para Linux, Windows e
+macOS (com `SHA256SUMS`) serão anexados a cada release do GitHub.
+
+## Recursos
+
+* **Fontes**: arquivos `.sql`, diretórios de arquivos `.sql`, a saída de
+  `pg_dump --schema-only` (linhas de sessão `SET`/`set_config`/`setval` e
+  `OWNER TO` são aceitas e ignoradas) e bancos ao vivo `postgres://`,
+  introspectados via `pg_catalog` (PostgreSQL 13–18). `--shadow` deixa o
+  próprio PostgreSQL validar e normalizar as fontes SQL.
+* **Objetos**: schemas, extensões, tabelas (colunas, defaults, identity,
+  colunas geradas, `STORAGE`, partições), restrições primary key / unique /
+  check / foreign key / exclusion, índices em tabelas e em views
+  materializadas, views e views materializadas, sequências, enums, domínios,
+  tipos compostos, funções e procedures, triggers, políticas de segurança em
+  nível de linha, comentários e grants.
+* **Ordenação**: um único grafo de dependências ordena criações, alterações
+  e remoções, incluindo cadeias de views, foreign keys mútuas e referências
+  entre schemas.
+* **Segurança**: cada comando é classificado como destrutivo ou de bloqueio
+  (veja [Análise de perigos](#análise-de-perigos)); `--fail-on-hazard`
+  transforma perigos no código de saída 2 para a CI.
+* **Planos online**: `--online` divide a migração em fases confirmadas
+  (`ADD ... NOT VALID`, depois cada `VALIDATE` em sua própria transação,
+  depois `SET NOT NULL`), cria índices `CONCURRENTLY` fora de transação e
+  define `lock_timeout` em cada bloco.
+* **Renomeações**: dicas `--rename` explícitas para tabelas, colunas e
+  outros objetos; nunca inferidas. Renomear uma tabela também renomeia os
+  nomes derivados de suas restrições e índices (`users_pkey` →
+  `people_pkey`).
+* **Apply**: `pgdelta apply` executa o plano no banco `--from`, bloco a
+  bloco, para no primeiro erro e mostra o tempo de cada comando.
+* **Filtros de schema**: `--schema` / `--exclude-schema` em `diff`, `apply`
+  e `inspect`.
+* **Segurança de conexão**: o TLS segue o `sslmode` da libpq (`prefer` por
+  padrão, `require`, `verify-ca`, `verify-full`, `sslrootcert`); senhas são
+  ocultadas de todas as mensagens, e `PGDELTA_FROM` / `PGDELTA_TO` mantêm as
+  URLs fora da saída do `ps`.
+
+Os casos em `crates/pgdelta-core/tests/cases` são verificados contra uma
+matriz PostgreSQL 13–18 ao vivo: cada migração gerada é aplicada e o
+`pg_dump` do resultado precisa ser igual ao `pg_dump` do alvo.
 
 Veja [SPEC.md](SPEC.md) para o projeto,
 [docs/SPEC-CHECKLIST.md](docs/SPEC-CHECKLIST.md) para a verificação de cada
 requisito, [docs/parser.md](docs/parser.md) para a decisão sobre o parser e
-[docs/safety.md](docs/safety.md) para as regras de segurança e suas citações
-oficiais do PostgreSQL.
+o que não é modelado, e [docs/safety.md](docs/safety.md) para as regras de
+segurança e suas citações oficiais do PostgreSQL.
 
 ## Uso
 
 Todos os exemplos com arquivos SQL abaixo usam as fixtures executáveis em
 `examples/basic/`. A saída de cada comando foi verificada exatamente como
 mostrada; os exemplos com `postgres://` também exigem um servidor acessível.
+`pgdelta` abaixo é o binário instalado; num clone, `cargo run -p pgdelta --`
+funciona da mesma forma.
 
 ```sh
 # Gerar um script de migração (escreve migration.sql)
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql --output migration.sql
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
+  --output migration.sql
 
 # Plano em JSON (seções, comandos, perigos, resumo)
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql --json
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql --json
 
-# Plano seguro para produção: NOT VALID → VALIDATE → SET NOT NULL,
-# FK NOT VALID → VALIDATE, CREATE INDEX CONCURRENTLY fora de transação
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql --online
+# Plano seguro para produção em fases confirmadas, com lock_timeout = 5s
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql --online
+
+# Timeouts explícitos (também sem --online)
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
+  --lock-timeout 2s --statement-timeout 15min
 
 # Dicas de renomeação explícitas (nunca inferidas silenciosamente)
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql \
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
   --rename table.users=people --rename column.people.email=contact
 
+# Apenas alguns schemas (repetível; --exclude-schema tem prioridade)
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
+  --schema public --exclude-schema audit
+
 # Falhar no CI quando o plano contém perigos (código de saída 2)
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql --fail-on-hazard
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
+  --fail-on-hazard
 
 # Analisar uma migração escrita à mão com as mesmas regras
-cargo run -p pgdelta -- lint migration.sql --json
+pgdelta lint migration.sql --json
 
-# Despejar o modelo normalizado de uma fonte
-cargo run -p pgdelta -- inspect examples/basic/old.sql
+# Despejar o modelo normalizado de uma fonte (aceita saída do pg_dump)
+pgdelta inspect examples/basic/old.sql
+pgdelta inspect crates/pgdelta-core/tests/fixtures/pg_dump_17_schema.sql
 
-# Comparar um banco ao vivo com um esquema declarativo
-cargo run -p pgdelta -- diff --from postgres://user:pass@host/db \
-  --to examples/basic/new.sql
+# Comparar um banco ao vivo com um esquema declarativo; a URL vem do
+# ambiente para que a senha não apareça na lista de processos
+PGDELTA_FROM=postgres://user:pass@host/db \
+  pgdelta diff --to examples/basic/new.sql
+
+# Conexão criptografada que verifica o servidor contra uma CA privada
+pgdelta diff --to examples/basic/new.sql \
+  --from 'postgres://user@host/db?sslmode=verify-full&sslrootcert=ca.pem'
+
+# Migrar o próprio banco ao vivo, em fases online
+PGDELTA_FROM=postgres://user:pass@host/db \
+  pgdelta apply --to examples/basic/new.sql --online --allow-hazards
 
 # Deixar o PostgreSQL validar e normalizar fontes SQL em um banco shadow
-cargo run -p pgdelta -- diff --from examples/basic/old.sql \
-  --to examples/basic/new.sql --shadow postgres://user:pass@host/postgres
+pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
+  --shadow postgres://user:pass@host/postgres
 ```
 
-O script tem um bloco transacional explícito `BEGIN; ... COMMIT;` com
-renomeações, remoções e alterações comuns. Etapas não transacionais
-(`CREATE INDEX CONCURRENTLY`) vêm depois, em seção identificada. O resumo
-humano e os marcadores de perigo vão para **stderr**; SQL e JSON vão para
-**stdout**, para permitir pipes. `--color auto|always|never` controla ANSI
-(`auto` respeita `NO_COLOR`).
+### O script
+
+Cada bloco `BEGIN; ... COMMIT;` é uma transação; execute os blocos em
+ordem. Sem `--online` há um único bloco. Com `--online` (ou uma opção de
+timeout) cada bloco começa com `SET LOCAL lock_timeout` /
+`statement_timeout`, e `--online` acrescenta as fases. Comandos que não
+podem rodar em transação (`CREATE INDEX CONCURRENTLY`) vêm depois, numa
+seção não transacional identificada que começa com um `SET` de sessão. Para
+`examples/basic`, o plano `--online` começa assim:
+
+```sql
+BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+
+DROP TABLE "public"."users";
+...
+ALTER TABLE "public"."posts" ADD CONSTRAINT "posts_user_id_not_null_check" CHECK ("user_id" IS NOT NULL) NOT VALID;
+...
+COMMIT;
+
+BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE "public"."posts" VALIDATE CONSTRAINT "posts_user_id_not_null_check";
+
+COMMIT;
+```
+
+O script é escrito primeiro; depois, o resumo humano e os marcadores de
+perigo vão para **stderr**, e SQL e JSON vão para **stdout**, para permitir
+pipes. `--color auto|always|never` controla ANSI (`auto` respeita
+`NO_COLOR`).
+
+### `apply`
+
+`pgdelta apply` planeja exatamente como `diff`, com `--from` sendo o banco a
+migrar (precisa ser uma URL `postgres://`), e então executa os blocos em
+ordem. Um plano com perigos é mostrado e recusado (código 2), a menos que
+`--allow-hazards` seja passado. Cada comando mostra seu tempo
+(`  ok     12.3 ms  ALTER TABLE ...`). No primeiro erro, o bloco atual sofre
+rollback e o pgdelta sai com código 1; os blocos confirmados antes continuam
+aplicados, então rodar `apply` de novo planeja apenas o que falta.
 
 ### Códigos de saída
 
 | Código | Significado |
 | ------ | ----------- |
 | 0 | Sucesso (inclui "sem alterações"). |
-| 1 | Erro operacional (fonte inválida, SQL inválido, dica de renomeação inválida). |
-| 2 | Perigos encontrados com `--fail-on-hazard`. |
+| 1 | Erro operacional (fonte inválida, SQL inválido, dica de renomeação inválida, comando do `apply` que falhou). |
+| 2 | Perigos encontrados com `--fail-on-hazard`, ou `apply` recusou um plano com perigos. |
 
 ### Análise de perigos
 
 Cada comando é classificado como **destrutivo** (`DROP TABLE/SCHEMA/COLUMN`,
-`DROP CONSTRAINT`, estreitamento de tipo) ou de **bloqueio** (`ALTER COLUMN
-TYPE` com reescrita, `SET NOT NULL` sem `CHECK` validado, `ADD
-CHECK/FOREIGN KEY` sem `NOT VALID`, `CREATE INDEX` comum,
-`CREATE INDEX CONCURRENTLY` dentro de transação). `--online` elimina os
-perigos de bloqueio que podem ser tornados seguros sem alterar o esquema
-final; etapas destrutivas continuam sendo informadas porque descartam dados.
+`DROP CONSTRAINT`, `DROP FUNCTION`, estreitamento de tipo, mudança de tipo
+cujo cast pode falhar, remoção de valores de enum, `ADD COLUMN ... NOT NULL`
+sem default) ou de **bloqueio** (`ALTER COLUMN TYPE` com reescrita,
+`ADD COLUMN` com default volátil, `SET NOT NULL` sem `CHECK` validado, `ADD
+CHECK/FOREIGN KEY` sem `NOT VALID`, `VALIDATE` na mesma transação que criou
+a restrição, `CREATE INDEX` comum, `CREATE INDEX CONCURRENTLY` dentro de
+transação). `--online` elimina os perigos de bloqueio que podem ser
+tornados seguros sem alterar o esquema final; etapas destrutivas continuam
+sendo informadas porque descartam dados. Uma linha de perigo fica assim:
+
+```text
+  [!] statement 1 [destructive] drop-table: DROP TABLE removes every row in the table; ...
+      DROP TABLE "public"."users";
+```
+
+Os códigos e suas fontes no PostgreSQL estão em
+[docs/safety.md](docs/safety.md).
 
 ## Desenvolvimento
 
@@ -109,6 +219,10 @@ cargo test --workspace
 Os testes de integração ao vivo precisam de `PGDELTA_TEST_DATABASE_URL`
 apontando para PostgreSQL 13–18. Sem a variável, eles imprimem o motivo da
 ignoração e retornam; a CI roda a matriz `postgres:13` … `postgres:18`.
+
+`cargo test --release -p pgdelta-core --test scaling -- --ignored` roda as
+verificações de escala, só em release (ingestão quase linear, diff de 3000
+tabelas).
 
 Fim de linha LF (`.gitattributes`). O repositório não é publicado no
 crates.io.

@@ -1,13 +1,15 @@
 # Contributing to pgdelta
 
-Thanks for helping. The project is developed in milestones defined in
-[SPEC.md](SPEC.md); please keep changes inside the current milestone's scope.
+Thanks for helping. The design is in [SPEC.md](SPEC.md); open an issue
+before a change that goes beyond it.
 
 ## Ground rules
 
 * No stubs: no `todo!()`, `unimplemented!()`, ignored or placeholder tests,
   and no features that silently do nothing. Unsupported SQL must fail with a
-  source-located error.
+  source-located error. The one exception is `tests/scaling.rs`: its timing
+  checks are `#[ignore]` because they only mean something in release mode,
+  and the CI `scaling` job runs them with `--release -- --ignored`.
 * Tests assert real behaviour with known-valid and known-invalid vectors.
   Never weaken or delete a test to make a change pass — fix the root cause.
 * Production rules must be backed by the official PostgreSQL documentation

@@ -92,9 +92,10 @@ impl From<ColorArg> for ColorChoice {
     name = "pgdelta",
     version,
     about = "Diff two PostgreSQL schemas and generate a safe, ordered migration script",
-    long_about = "pgdelta diffs two PostgreSQL schemas — SQL files or directories of \
-                  .sql files — and generates a dependency-ordered migration script with \
-                  clearly separated transactional and non-transactional sections."
+    long_about = "pgdelta diffs two PostgreSQL schemas — SQL files, directories of \
+                  .sql files or live postgres:// databases — and generates a \
+                  dependency-ordered migration script with clearly separated \
+                  transactional and non-transactional sections."
 )]
 struct Cli {
     /// The subcommand to run.

@@ -6,6 +6,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+The items of the December 2026 review, with their tests, are listed in
+[docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
+
+### Added
+
+- `pgdelta apply` plans like `diff` and executes the plan on the `--from`
+  database block by block. It refuses a plan with hazards unless
+  `--allow-hazards` is given (exit 2), prints the time of each statement and
+  stops at the first error, rolling back only the current block.
+- `--online` now runs in committed phases: `ADD ... NOT VALID`, each
+  `VALIDATE CONSTRAINT` in its own transaction, then `SET NOT NULL`, then
+  `CREATE INDEX CONCURRENTLY` outside a transaction.
+- `--lock-timeout` and `--statement-timeout` (`lock_timeout` defaults to 5s
+  with `--online`); every block starts with `SET LOCAL`.
+- `--schema` / `--exclude-schema` (repeatable) for `diff`, `apply` and
+  `inspect`.
+- `--from` / `--to` fall back to `PGDELTA_FROM` / `PGDELTA_TO`.
+- `pg_dump --schema-only` output loads: psql meta-commands, `set_config`,
+  `setval`, `SET` and `OWNER TO` are accepted and ignored, three-part column
+  comment names are accepted, and pg_dump's deparsed spellings compare equal
+  to authored SQL.
+- Type aliases `int2/int4/int8`, `float4/float8`, `uuid`, `tsvector`,
+  `tsquery` and `varbit`; extension types keep their typmods as written.
+- Indexes on materialized views (dropped with the view, recreated after it,
+  never `CONCURRENTLY` when the view is new).
+- `--rename table.old=new` also renames the table's derived constraint and
+  index names (`old_pkey` becomes `new_pkey`).
+- Hazards `add-not-null-without-default`, `volatile-default-rewrite`,
+  `type-cast-may-fail`, `drop-routine` and, in `lint`,
+  `validate-in-same-transaction`.
+- TLS follows libpq's `sslmode` (`prefer` by default, `require`,
+  `verify-ca`, `verify-full`) and `sslrootcert`; a missing password comes
+  from `PGPASSWORD` or the password file.
+- CI: an MSRV job (Rust 1.88), release-mode scaling checks, a PostgreSQL 17
+  entry over TLS, a check that rustls does not use aws-lc-rs, and a pinned
+  `pg_dump` 18 client for the convergence oracle.
+- `release.yml` builds Linux, Windows and macOS archives plus `SHA256SUMS`
+  on a tag or by hand. It does not publish anything.
+
+### Changed
+
+- Hazard lines read `[destructive] drop-table: ...` (a space after the
+  category tag).
+- The script is written before the human summary, and a closed stderr no
+  longer stops it from being written.
+- Column comments are rendered as `COMMENT ON COLUMN "schema"."table"."column"`.
+- Error messages for unsupported statements name what is not modelled and
+  point to `docs/parser.md#unsupported` instead of "milestone" wording.
+- SQL ingestion and planning are near-linear: a 3000-table diff went from
+  17 s to under half a second.
+
+### Fixed
+
+- Every TLS connection panicked ("Could not automatically determine the
+  process-level CryptoProvider").
+- Connection URLs with passwords were echoed in errors and script headers.
+- A function return-type change used `CREATE OR REPLACE`, which PostgreSQL
+  refuses; it now drops and creates the function.
+- `ALTER COLUMN ... TYPE` without an assignment cast now has `USING`.
+- `GRANT ... TO PUBLIC` was rendered as the quoted role `"PUBLIC"`.
+- A domain `CHECK` change dropped the domain while columns used it; it is
+  now altered in place.
+- `ALTER TYPE ... ADD VALUE` runs in its own transaction, so later
+  statements can use the new value.
+- Materialized views were recreated only because of `WITH [NO] DATA`.
+- The hostile-input tests left `pgdelta-hostile-*` directories in the
+  temporary folder.
+
 ## [0.5.0] — milestone 5
 
 ### Added

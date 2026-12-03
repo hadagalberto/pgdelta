@@ -303,9 +303,12 @@ through the *same* normalisers used by the SQL parser:
 
 Catalog columns and deparsing helpers are cited in the module documentation
 at the top of `src/introspect.rs` (PostgreSQL 18 catalog and functions-info
-reference pages). TLS uses `tokio-postgres-rustls` with the bundled Mozilla
-root store when `sslmode=require|verify-ca|verify-full` (or `ssl=true`) is
-present in the URL; local/CI service containers use `NoTls`.
+reference pages). TLS uses `tokio-postgres-rustls` (rustls with the `ring`
+provider) and follows libpq's `sslmode`: no `sslmode` means `prefer` (try
+TLS, fall back to plaintext), `disable` never encrypts, `require` encrypts
+without verifying the certificate, and `verify-ca` / `verify-full` verify it
+against `sslrootcert=<file.pem>` or, without one, the bundled Mozilla root
+store (`verify-full` also checks the host name). See `src/connection.rs`.
 
 `--shadow postgres://...` applies a SQL source statement-by-statement to a
 dedicated database (`pgdelta_shadow`) on that server: it is created on first
