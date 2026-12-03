@@ -201,7 +201,12 @@ pub(crate) fn apply_rename_hints(
     let mut ops = Vec::new();
     for hint in hints {
         let op = match hint.kind {
-            RenameKind::Table => apply_table(&mut working, to, hint)?,
+            RenameKind::Table => {
+                let op = apply_table(&mut working, to, hint)?;
+                ops.push(op);
+                ops.extend(rename_derived_names(&mut working, to, hint));
+                continue;
+            }
             RenameKind::Column => apply_column(&mut working, to, hint)?,
             RenameKind::Index => apply_index(&mut working, to, hint)?,
             RenameKind::View => apply_view(&mut working, to, hint)?,
@@ -247,6 +252,112 @@ fn apply_table(working: &mut Catalog, to: &Catalog, hint: &RenameHint) -> Result
         object: qualified(&hint.schema, &hint.new),
         sql: format!("ALTER TABLE {qual} RENAME TO {};", quote_ident(&hint.new)),
     })
+}
+
+/// After `--rename table.old=new`, renames the constraints and indexes of
+/// the table whose names were derived from the old table name and whose
+/// counterpart in the target differs only by that prefix (`users_pkey` ->
+/// `people_pkey`), with the same definition (item 10b).
+///
+/// Dropping and re-adding them instead would rebuild a primary key's index
+/// and fails outright while a foreign key depends on it (PostgreSQL docs,
+/// ALTER TABLE: DROP CONSTRAINT needs CASCADE "to drop ... objects that
+/// depend on the constraint"). `RENAME CONSTRAINT` on an index-backed
+/// constraint renames its index as well (ALTER TABLE docs).
+fn rename_derived_names(working: &mut Catalog, to: &Catalog, hint: &RenameHint) -> Vec<RenameOp> {
+    let schema = hint.schema.as_str();
+    let old_prefix = format!("{}_", hint.old);
+    let derived = |name: &str| {
+        name.strip_prefix(&old_prefix)
+            .map(|rest| crate::naming::truncate_ident(&format!("{}_{rest}", hint.new)))
+    };
+    let mut ops = Vec::new();
+
+    let key = (schema.to_owned(), hint.new.clone());
+    if let (Some(table), Some(target)) = (working.tables.get(&key), to.tables.get(&key)) {
+        let renames: Vec<(String, String)> = table
+            .constraints
+            .iter()
+            .filter_map(|constraint| {
+                let new_name = derived(&constraint.name)?;
+                let wanted = crate::model::Constraint {
+                    name: new_name.clone(),
+                    ..constraint.clone()
+                };
+                let free = !table.constraints.iter().any(|c| c.name == new_name)
+                    && !target.constraints.iter().any(|c| c.name == constraint.name);
+                (free && target.constraints.contains(&wanted))
+                    .then(|| (constraint.name.clone(), new_name))
+            })
+            .collect();
+        for (old_name, new_name) in renames {
+            if let Some(table) = working.tables.get_mut(&key)
+                && let Some(constraint) = table.constraints.iter_mut().find(|c| c.name == old_name)
+            {
+                constraint.name.clone_from(&new_name);
+            }
+            rename_object_ref(
+                working,
+                ObjectKind::Constraint,
+                schema,
+                &format!("{}.{old_name}", hint.new),
+                &format!("{}.{new_name}", hint.new),
+            );
+            let table_qual = qualified(schema, &hint.new);
+            ops.push(RenameOp {
+                rank: 2,
+                key: format!("rename-constraint:{table_qual}.{old_name}"),
+                object: format!("{}.{new_name}", hint.new),
+                sql: format!(
+                    "ALTER TABLE {table_qual} RENAME CONSTRAINT {} TO {};",
+                    quote_ident(&old_name),
+                    quote_ident(&new_name)
+                ),
+            });
+        }
+    }
+
+    let index_renames: Vec<(String, String)> = working
+        .indexes
+        .values()
+        .filter(|index| index.table_schema == schema && index.table == hint.new)
+        .filter_map(|index| {
+            let new_name = derived(&index.name)?;
+            let target = to.indexes.get(&(schema.to_owned(), new_name.clone()))?;
+            let wanted = crate::model::Index {
+                name: new_name.clone(),
+                concurrent: target.concurrent,
+                ..index.clone()
+            };
+            let free = !working
+                .indexes
+                .contains_key(&(schema.to_owned(), new_name.clone()))
+                && !to
+                    .indexes
+                    .contains_key(&(schema.to_owned(), index.name.clone()));
+            (free && *target == wanted).then(|| (index.name.clone(), new_name))
+        })
+        .collect();
+    for (old_name, new_name) in index_renames {
+        if let Some(mut index) = working
+            .indexes
+            .remove(&(schema.to_owned(), old_name.clone()))
+        {
+            index.name.clone_from(&new_name);
+            working
+                .indexes
+                .insert((schema.to_owned(), new_name.clone()), index);
+        }
+        rename_object_ref(working, ObjectKind::Index, schema, &old_name, &new_name);
+        let qual = qualified(schema, &old_name);
+        ops.push(RenameOp {
+            rank: 2,
+            key: format!("rename-index:{qual}"),
+            object: qualified(schema, &new_name),
+            sql: format!("ALTER INDEX {qual} RENAME TO {};", quote_ident(&new_name)),
+        });
+    }
+    ops
 }
 
 fn apply_column(working: &mut Catalog, to: &Catalog, hint: &RenameHint) -> Result<RenameOp> {
@@ -843,7 +954,15 @@ mod tests {
             parse_rename_hint("index.users_email_idx=people_email_idx").unwrap(),
         ];
         let (renamed, ops) = apply_rename_hints(&from, &to, &hints).unwrap();
-        assert_eq!(ops.len(), 3);
+        // Item 10b: the table rename also renames its derived primary key
+        // users_pkey -> people_pkey (posts' FK depends on it), so there are
+        // four statements, not three.
+        assert_eq!(ops.len(), 4);
+        assert!(
+            ops.iter().any(|op| op.sql
+                == "ALTER TABLE \"public\".\"people\" RENAME CONSTRAINT \"users_pkey\" TO \"people_pkey\";"),
+            "{ops:?}"
+        );
         assert!(renamed.table("public", "people").is_some());
         assert!(renamed.table("public", "users").is_none());
         // The FK reference followed the table; the index followed both the
