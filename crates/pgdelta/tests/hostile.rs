@@ -388,3 +388,95 @@ fn connection_errors_never_print_the_password() {
         assert!(err.contains("bob:***@"), "{err}");
     }
 }
+
+/// 2026-12 review follow-up: a libpq keyword/value connection string was not
+/// recognised, was treated as a file path, and the "neither a file nor a
+/// directory" error echoed it whole, password included. The forms below come
+/// from the libpq manual (section 32.1.1.1: spaces around `=` are optional,
+/// a value with spaces is single-quoted, `\'` escapes a quote) and section
+/// 32.1.1.2 (URI userinfo, percent-encoding, `password` query parameter).
+/// Port 1 refuses the connection, so a recognised connection ends in a
+/// "connecting" error; the secret marker `Zq9` must never appear.
+#[test]
+fn keyword_value_connection_strings_are_connections_and_never_leak() {
+    let work = Work::new();
+    let empty = work.text("kv-empty.sql", "");
+    let connections = [
+        "host=127.0.0.1 port=1 user=u password=Zq9Secret dbname=d",
+        "host=127.0.0.1 port=1 user=u password = Zq9Secret dbname=d",
+        "host=127.0.0.1 port=1 user=u password='Zq9 Secret' dbname=d",
+        r"host=127.0.0.1 port=1 user=u password='Zq9\'Secret' dbname=d",
+        "  dbname=d password=Zq9Secret host=127.0.0.1 port=1 user=u  ",
+        "postgres://u:Zq9Secret@127.0.0.1:1/d",
+        "postgresql://u:Zq9%53ecret@127.0.0.1:1/d",
+        "postgres://u@127.0.0.1:1/d?password=Zq9Secret",
+    ];
+    for connection in connections {
+        for args in [
+            vec!["diff", "--from", connection, "--to", path_str(&empty)],
+            vec![
+                "diff",
+                "--from",
+                path_str(&empty),
+                "--to",
+                connection,
+                "--json",
+            ],
+            vec!["inspect", connection],
+        ] {
+            let output = run(&args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(!err.contains("Zq9"), "password leaked for {args:?}: {err}");
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Zq9"),
+                "password leaked on stdout for {args:?}"
+            );
+            assert!(
+                err.contains("connecting"),
+                "{args:?} was not treated as a connection: {err}"
+            );
+        }
+    }
+}
+
+/// Redaction must not depend on recognition: a mistyped keyword (`hots`)
+/// makes the string neither a connection nor an existing path, and the
+/// error must still hide every password-like value.
+#[test]
+fn unrecognised_sources_never_echo_a_password() {
+    let work = Work::new();
+    let empty = work.text("kv-typo-empty.sql", "");
+    for spec in [
+        "hots=127.0.0.1 port=1 user=u password=Zq9Secret dbname=d",
+        "hots=127.0.0.1 PASSWORD = 'Zq9 Secret'",
+        "hots=127.0.0.1 sslpassword=Zq9Secret",
+        "postgres:/u:Zq9Secret@127.0.0.1/d",
+    ] {
+        let output = run(&["diff", "--from", spec, "--to", path_str(&empty)]);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{spec}: {err}");
+        assert!(!err.contains("Zq9"), "password leaked for {spec:?}: {err}");
+        assert!(err.contains("neither"), "{spec}: {err}");
+    }
+}
+
+/// The shadow connection may be a keyword/value string as well; a failure
+/// to reach it must not print its password.
+#[test]
+fn keyword_value_shadow_connection_never_leaks() {
+    let work = Work::new();
+    let empty = work.text("kv-shadow-empty.sql", "");
+    let output = run(&[
+        "diff",
+        "--from",
+        path_str(&empty),
+        "--to",
+        path_str(&empty),
+        "--shadow",
+        "host=127.0.0.1 port=1 user=u password=Zq9Secret dbname=d",
+    ]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(!err.contains("Zq9"), "password leaked: {err}");
+}

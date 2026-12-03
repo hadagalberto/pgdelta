@@ -22,14 +22,169 @@ use crate::model::Catalog;
 use crate::sql;
 
 /// A source specification from the command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented by hand so that a connection string is always
+/// redacted, even when the value ends up in a `{:?}` diagnostic.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SourceSpec {
-    /// A live database connection string, introspected through `pg_catalog`.
+    /// A live database connection: a `postgres://` URL or a libpq
+    /// keyword/value string, introspected through `pg_catalog`.
     Postgres(String),
     /// A single `.sql` file.
     SqlFile(PathBuf),
     /// A directory of `.sql` files (the "declarative schema" source).
     SqlDir(PathBuf),
+}
+
+impl std::fmt::Debug for SourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceSpec::Postgres(url) => f.debug_tuple("Postgres").field(&redact(url)).finish(),
+            SourceSpec::SqlFile(path) => f.debug_tuple("SqlFile").field(path).finish(),
+            SourceSpec::SqlDir(path) => f.debug_tuple("SqlDir").field(path).finish(),
+        }
+    }
+}
+
+/// Every parameter key word of libpq (PostgreSQL manual, section 32.1.2
+/// "Parameter Key Words", PostgreSQL 18). A keyword/value string is accepted
+/// as a connection only when every keyword in it is one of these.
+pub const LIBPQ_KEYWORDS: [&str; 52] = [
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "passfile",
+    "require_auth",
+    "channel_binding",
+    "connect_timeout",
+    "client_encoding",
+    "options",
+    "application_name",
+    "fallback_application_name",
+    "keepalives",
+    "keepalives_idle",
+    "keepalives_interval",
+    "keepalives_count",
+    "tcp_user_timeout",
+    "replication",
+    "gssencmode",
+    "sslmode",
+    "requiressl",
+    "sslnegotiation",
+    "sslcompression",
+    "sslcert",
+    "sslkey",
+    "sslkeylogfile",
+    "sslpassword",
+    "sslcertmode",
+    "sslrootcert",
+    "sslcrl",
+    "sslcrldir",
+    "sslsni",
+    "requirepeer",
+    "ssl_min_protocol_version",
+    "ssl_max_protocol_version",
+    "min_protocol_version",
+    "max_protocol_version",
+    "krbsrvname",
+    "gsslib",
+    "gssdelegation",
+    "scram_client_key",
+    "scram_server_key",
+    "service",
+    "target_session_attrs",
+    "load_balance_hosts",
+    "oauth_issuer",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_scope",
+    "oauth_ca_file",
+];
+
+/// The libpq parameters whose values are secrets. Redaction matches them
+/// case-insensitively, so it fails closed on misspelt input.
+const SECRET_KEYWORDS: [&str; 5] = [
+    "password",
+    "sslpassword",
+    "oauth_client_secret",
+    "scram_client_key",
+    "scram_server_key",
+];
+
+/// Whether `text` is a libpq keyword/value connection string.
+///
+/// The grammar is the manual's (section 32.1.1.1): `keyword = value`
+/// settings separated by whitespace, spaces around `=` optional, a value
+/// either unquoted (ends at whitespace; `\` escapes the next character) or
+/// single-quoted (`\'` and `\\` escapes). The whole string must parse, it
+/// must hold at least one setting, and every keyword must be a documented
+/// libpq keyword ([`LIBPQ_KEYWORDS`]), so a file name that merely contains
+/// `=` is not mistaken for a connection.
+#[must_use]
+pub fn is_keyword_value_connection(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut settings = 0;
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index == bytes.len() {
+            return settings > 0;
+        }
+        let keyword_start = index;
+        while index < bytes.len() && (bytes[index].is_ascii_lowercase() || bytes[index] == b'_') {
+            index += 1;
+        }
+        if !LIBPQ_KEYWORDS.contains(&&text[keyword_start..index]) {
+            return false;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'=') {
+            return false;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        match value_end(bytes, index, false) {
+            Some(end) => index = end,
+            None => return false,
+        }
+        settings += 1;
+    }
+}
+
+/// The end of the value starting at `start`: a single-quoted value ends
+/// after its closing quote (`None` when it never closes); an unquoted value
+/// ends at whitespace, or for URL query values also at `&` or `#`.
+fn value_end(bytes: &[u8], start: usize, url_query: bool) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'\'') {
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'\'' => return Some(index + 1),
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !url_query => index += 2,
+            b'&' | b'#' if url_query => break,
+            byte if byte.is_ascii_whitespace() => break,
+            _ => index += 1,
+        }
+    }
+    Some(index.min(bytes.len()))
 }
 
 /// Replaces every password in a connection string with `***`.
@@ -42,8 +197,12 @@ pub enum SourceSpec {
 /// The userinfo is located exactly like `tokio-postgres` locates it (the
 /// text before the *first* `@` after `://`, split at the first `:`), so a
 /// password containing a raw `/`, `?` or `#` is still redacted: redaction
-/// fails closed rather than open. `password=` parameters (URL query or
-/// `key=value` form) are redacted as well.
+/// fails closed rather than open. The values of `password` and the other
+/// secret parameters (`sslpassword`, `oauth_client_secret`,
+/// `scram_client_key`, `scram_server_key`) are redacted too, as URL query
+/// parameters or as libpq `keyword = value` settings, with or without
+/// spaces around `=`, quoted or not, and whatever their letter case. This
+/// does not depend on the text being a valid connection string.
 ///
 /// ```
 /// use pgdelta_core::source::redact;
@@ -54,6 +213,10 @@ pub enum SourceSpec {
 /// assert_eq!(
 ///     redact("postgres://bob@db.example/app"),
 ///     "postgres://bob@db.example/app"
+/// );
+/// assert_eq!(
+///     redact("host=db password = 'S3 cret' dbname=app"),
+///     "host=db password = *** dbname=app"
 /// );
 /// ```
 #[must_use]
@@ -68,67 +231,86 @@ pub fn redact(url: &str) -> String {
         },
         None => url.to_owned(),
     };
-    redact_password_parameters(&userinfo_redacted)
+    redact_secret_parameters(&userinfo_redacted, url.contains("://"))
 }
 
-/// Redacts the value of every `password=` parameter, whether it is a URL
-/// query parameter (ends at `&`) or a libpq `key=value` pair (ends at
-/// whitespace, or at the closing quote of a quoted value).
-fn redact_password_parameters(text: &str) -> String {
-    const KEY: &str = "password=";
-    let lower = text.to_ascii_lowercase();
+/// Redacts the value of every secret parameter, whether it is a URL query
+/// parameter (ends at `&` or `#`) or a libpq setting (ends at whitespace,
+/// or at the closing quote of a quoted value).
+fn redact_secret_parameters(text: &str, url: bool) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
     let mut index = 0;
-    while let Some(found) = lower[index..].find(KEY) {
-        let start = index + found;
-        let boundary = start == 0
-            || matches!(
-                text.as_bytes()[start - 1],
-                b'?' | b'&' | b' ' | b'\t' | b'\n'
-            );
-        let value_start = start + KEY.len();
-        out.push_str(&text[index..value_start]);
-        if !boundary {
-            index = value_start;
+    while index < bytes.len() {
+        let boundary = index == 0
+            || matches!(bytes[index - 1], b'?' | b'&')
+            || bytes[index - 1].is_ascii_whitespace();
+        let keyword = if boundary {
+            SECRET_KEYWORDS.iter().find(|keyword| {
+                text.get(index..index + keyword.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
+            })
+        } else {
+            None
+        };
+        let Some(keyword) = keyword else {
+            index += 1;
+            continue;
+        };
+        let mut cursor = index + keyword.len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            index += 1;
             continue;
         }
-        let rest = &text[value_start..];
-        let value_len = if let Some(quoted) = rest.strip_prefix('\'') {
-            // A quoted libpq value ends at the first unescaped quote.
-            let mut end = quoted.len();
-            let mut escaped = false;
-            for (offset, c) in quoted.char_indices() {
-                match c {
-                    '\\' if !escaped => escaped = true,
-                    '\'' if !escaped => {
-                        end = offset + 1;
-                        break;
-                    }
-                    _ => escaped = false,
-                }
-            }
-            1 + end
-        } else {
-            rest.find(['&', ' ', '\t', '\n', '#']).unwrap_or(rest.len())
-        };
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        // An unterminated quote hides the rest of the text (fail closed).
+        let end = value_end(bytes, cursor, url).unwrap_or(bytes.len());
+        out.push_str(&text[copied..cursor]);
         out.push_str("***");
-        index = value_start + value_len;
+        copied = end;
+        index = end.max(index + 1);
     }
-    out.push_str(&text[index..]);
+    out.push_str(&text[copied.min(text.len())..]);
     out
+}
+
+/// How a `--from`/`--to`/`inspect` argument is shown in diagnostics: quoted
+/// and [`redact`]ed, except that a value which is not a recognised
+/// `postgres://` URL but contains `@` is not shown at all, because a
+/// mistyped URL (`postgres:/user:secret@host`) can carry a password where
+/// [`redact`] cannot find it.
+#[must_use]
+pub fn display_source(spec: &str) -> String {
+    let trimmed = spec.trim();
+    let url = trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://");
+    if trimmed.contains('@') && !url {
+        "(value not shown: it may contain a password)".to_owned()
+    } else {
+        format!("{:?}", redact(trimmed))
+    }
 }
 
 impl SourceSpec {
     /// Parses a `--from`/`--to` argument.
     ///
     /// `postgres://`/`postgresql://` URLs select the live source; an
-    /// existing directory selects the directory source; anything else is
-    /// treated as a file path.
+    /// existing directory selects the directory source and an existing file
+    /// the file source; a libpq keyword/value string
+    /// ([`is_keyword_value_connection`]) selects the live source too.
     ///
     /// # Errors
     ///
-    /// Returns an error when the path exists as neither a file nor a
-    /// directory.
+    /// Returns an error when the argument is none of these. The message
+    /// shows the argument with every password redacted, and leaves it out
+    /// entirely when it contains `@` (a mistyped URL could carry a password
+    /// in its userinfo).
     pub fn parse(spec: &str) -> Result<Self> {
         let trimmed = spec.trim();
         if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
@@ -141,8 +323,15 @@ impl SourceSpec {
         if path.is_file() {
             return Ok(SourceSpec::SqlFile(path.to_owned()));
         }
+        if is_keyword_value_connection(trimmed) {
+            return Ok(SourceSpec::Postgres(trimmed.to_owned()));
+        }
+        let shown = display_source(trimmed);
         Err(Error::Io {
-            context: format!("source {spec:?} is neither an existing file nor a directory"),
+            context: format!(
+                "source {shown} is neither an existing file nor a directory, nor a \
+                 connection string (postgres:// URL or libpq keyword=value)"
+            ),
             inner: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file or directory"),
         })
     }
@@ -237,6 +426,10 @@ fn sql_dir_text(dir: &Path) -> Result<String> {
 pub const SHADOW_DATABASE: &str = "pgdelta_shadow";
 
 fn with_database(base: &str, database: &str) -> String {
+    if !base.contains("://") {
+        // libpq keyword/value: the last `dbname` setting wins.
+        return format!("{base} dbname={database}");
+    }
     let (scheme, rest) = base.split_once("://").unwrap_or(("postgres", base));
     let (authority, tail) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
@@ -462,7 +655,9 @@ fn collect_sql_files(dir: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::{SourceSpec, display_source, is_keyword_value_connection, redact, with_database};
 
     /// Expected values are written by hand from the URI grammar libpq and
     /// tokio-postgres accept: `postgres://user:password@host/db?k=v`.
@@ -501,5 +696,141 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(redact(input), expected, "redacting {input:?}");
         }
+    }
+
+    /// 2026-12 review follow-up. Expected values are written by hand from
+    /// the libpq manual, section 32.1.1.1: settings are `keyword = value`
+    /// separated by whitespace, spaces around `=` are optional, a value with
+    /// spaces is single-quoted and `\'` / `\` escape inside it; the keywords
+    /// are the ones listed in section 32.1.2.
+    #[test]
+    fn keyword_value_strings_are_recognised_by_the_libpq_grammar() {
+        for text in [
+            "host=localhost port=5432 dbname=mydb connect_timeout=10",
+            "dbname=app",
+            "host = db  user=bob   password = 'a b'",
+            r"host=db password='it\'s' application_name='x\y'",
+            "service=prod sslmode=verify-full",
+            "user=bob password=''",
+        ] {
+            assert!(
+                is_keyword_value_connection(text),
+                "{text:?} should be a connection"
+            );
+        }
+        for text in [
+            "",
+            "   ",
+            "schema.sql",
+            "migrations/v=2.sql",
+            "a=b",
+            "hots=db dbname=app",
+            "Host=db",
+            "host",
+            "host=db dbname",
+            "host=db password='unterminated",
+            "postgres://db/app",
+        ] {
+            assert!(
+                !is_keyword_value_connection(text),
+                "{text:?} should not be a connection"
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_value_sources_parse_as_connections() {
+        let spec =
+            SourceSpec::parse("  host=127.0.0.1 port=1 dbname=d password=Zq9Secret ").unwrap();
+        assert_eq!(
+            spec,
+            SourceSpec::Postgres("host=127.0.0.1 port=1 dbname=d password=Zq9Secret".to_owned())
+        );
+        assert_eq!(
+            spec.describe(),
+            "host=127.0.0.1 port=1 dbname=d password=***"
+        );
+        // Debug is hand-written so `{:?}` never shows the password.
+        let debug = format!("{spec:?}");
+        assert!(!debug.contains("Zq9"), "{debug}");
+        assert!(debug.contains("password=***"), "{debug}");
+        let url = SourceSpec::parse("postgres://u:Zq9Secret@h/d").unwrap();
+        assert!(!format!("{url:?}").contains("Zq9"));
+    }
+
+    #[test]
+    fn unrecognised_sources_are_errors_that_hide_passwords() {
+        let error = SourceSpec::parse("hots=h password = 'Zq9 Secret'")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("Zq9"), "{error}");
+        assert!(error.contains("password = ***"), "{error}");
+        // A mistyped URL with userinfo is not shown at all.
+        let error = SourceSpec::parse("postgres:/u:Zq9Secret@h/d")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("Zq9"), "{error}");
+        assert_eq!(
+            display_source("postgres:/u:Zq9Secret@h/d"),
+            "(value not shown: it may contain a password)"
+        );
+        assert_eq!(display_source("missing.sql"), "\"missing.sql\"");
+    }
+
+    #[test]
+    fn redaction_covers_every_password_spelling() {
+        let cases = [
+            ("password = S3cret dbname=app", "password = *** dbname=app"),
+            ("host=db PASSWORD=S3cret", "host=db PASSWORD=***"),
+            ("host=db sslpassword=S3cret", "host=db sslpassword=***"),
+            (
+                "host=db oauth_client_secret='a b' x=1",
+                "host=db oauth_client_secret=*** x=1",
+            ),
+            (
+                r"host=db password='a\'b c' dbname=app",
+                "host=db password=*** dbname=app",
+            ),
+            (
+                r"host=db password=a\ b dbname=app",
+                "host=db password=*** dbname=app",
+            ),
+            // Unterminated quote: everything after it is hidden.
+            (
+                "host=db password='S3cret dbname=app",
+                "host=db password=***",
+            ),
+            // In a URL query the value ends at `&` or `#`.
+            (
+                "postgres://db/app?password=S3cret#frag",
+                "postgres://db/app?password=***#frag",
+            ),
+            (
+                "postgres://db/app?sslpassword=S3&password=S4",
+                "postgres://db/app?sslpassword=***&password=***",
+            ),
+            // Not a parameter name at a boundary: unchanged.
+            ("host=db mypassword=visible", "host=db mypassword=visible"),
+            ("host=db password", "host=db password"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact(input), expected, "redacting {input:?}");
+        }
+    }
+
+    #[test]
+    fn shadow_database_is_selected_in_both_connection_forms() {
+        assert_eq!(
+            with_database(
+                "postgres://u@h:5432/postgres?sslmode=require",
+                "pgdelta_shadow"
+            ),
+            "postgres://u@h:5432/pgdelta_shadow?sslmode=require"
+        );
+        // libpq: a later setting of the same keyword overrides an earlier one.
+        assert_eq!(
+            with_database("host=h dbname=postgres", "pgdelta_shadow"),
+            "host=h dbname=postgres dbname=pgdelta_shadow"
+        );
     }
 }

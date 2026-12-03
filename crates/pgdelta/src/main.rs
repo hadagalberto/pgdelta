@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgdelta_core::{
     ColorChoice, HazardLine, PlanOptions, SourceSpec, StatementInput, analyze_statements,
     load_catalog_with_shadow, parse_rename_hint, plan_with_options, render_hazard_report,
-    render_lint_json, source::redact,
+    render_lint_json, source::display_source,
 };
 
 /// Exit code used when an operational error occurred.
@@ -150,8 +150,8 @@ struct ApplyArgs {
 #[derive(clap::Args)]
 struct PlanArgs {
     /// Source the migration starts from: a `.sql` file, a directory of
-    /// `.sql` files, or a `postgres://` URL (`apply`: the database to
-    /// migrate). Read from `PGDELTA_FROM` when omitted, which keeps a URL
+    /// `.sql` files, or a connection (`postgres://` URL or libpq
+    /// `host=... dbname=...` string; `apply`: the database to migrate). Read from `PGDELTA_FROM` when omitted, which keeps a URL
     /// with a password out of `ps` output.
     #[arg(long, env = "PGDELTA_FROM", hide_env_values = true)]
     from: String,
@@ -210,7 +210,8 @@ impl SchemaFilter {
 #[derive(clap::Args)]
 struct InspectArgs {
     /// The source to inspect: a `.sql` file, a directory of `.sql`
-    /// files, or a `postgres://` URL.
+    /// files, or a connection (`postgres://` URL or libpq
+    /// `host=... dbname=...` string).
     source: String,
     /// Apply a SQL source to a fresh database on this server and introspect
     /// the result instead of parsing it in-process.
@@ -240,9 +241,9 @@ struct LintArgs {
 /// `apply`). Returns the plan and the parsed `--from` source.
 fn build_plan(args: &PlanArgs) -> Result<(pgdelta_core::Plan, SourceSpec), anyhow::Error> {
     let from_spec = SourceSpec::parse(&args.from)
-        .with_context(|| format!("parsing --from {:?}", redact(&args.from)))?;
+        .with_context(|| format!("parsing --from {}", display_source(&args.from)))?;
     let to_spec = SourceSpec::parse(&args.to)
-        .with_context(|| format!("parsing --to {:?}", redact(&args.to)))?;
+        .with_context(|| format!("parsing --to {}", display_source(&args.to)))?;
 
     let renames = args
         .renames
@@ -330,8 +331,9 @@ fn run_apply(args: &ApplyArgs) -> Result<ExitCode, anyhow::Error> {
     // database, so it must be a live one.
     let Ok(SourceSpec::Postgres(url)) = SourceSpec::parse(&args.plan.from) else {
         anyhow::bail!(
-            "apply migrates the --from database: --from must be a postgres:// URL, got {:?}",
-            redact(&args.plan.from)
+            "apply migrates the --from database: --from must be a postgres:// URL or a libpq \
+             keyword=value connection string, got {}",
+            display_source(&args.plan.from)
         );
     };
     let (planned, _) = build_plan(&args.plan)?;
@@ -371,7 +373,7 @@ fn run_apply(args: &ApplyArgs) -> Result<ExitCode, anyhow::Error> {
 
 fn run_inspect(args: &InspectArgs) -> Result<ExitCode, anyhow::Error> {
     let spec = SourceSpec::parse(&args.source)
-        .with_context(|| format!("parsing source {:?}", redact(&args.source)))?;
+        .with_context(|| format!("parsing source {}", display_source(&args.source)))?;
     let catalog = load_catalog_with_shadow(&spec, args.shadow.as_deref())
         .with_context(|| format!("loading source ({})", spec.describe()))?;
     let json = args.filter.apply(&catalog).to_json();
