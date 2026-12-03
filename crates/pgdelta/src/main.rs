@@ -36,9 +36,31 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("pgdelta: {error:#}");
+            report(&format!("pgdelta: {error:#}\n"));
             ExitCode::from(EXIT_ERROR)
         }
+    }
+}
+
+/// Writes human-readable text to stderr. Errors are ignored: the summary
+/// is informational, and a closed stderr (`2>&1 | head -2`) must not abort
+/// the run or lose the migration script (item 11). `eprint!` would panic.
+fn report(text: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr
+        .write_all(text.as_bytes())
+        .and_then(|()| stderr.flush());
+}
+
+/// Writes to stdout. A reader that stops early (`| head`) closes the pipe;
+/// that is not an error of the run, so `BrokenPipe` is treated as success.
+fn write_stdout(bytes: &[u8], what: &str) -> Result<(), anyhow::Error> {
+    let mut handle = std::io::stdout().lock();
+    match handle.write_all(bytes).and_then(|()| handle.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(error).with_context(|| format!("writing {what} to stdout"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -200,30 +222,31 @@ fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
     )
     .context("planning the migration")?;
 
-    let summary = planned.summary();
-    eprintln!(
-        "{} statement(s): {} create, {} alter, {} drop",
-        summary.total, summary.creates, summary.alters, summary.drops
-    );
-    eprint!(
-        "{}",
-        render_hazard_report(
-            &pgdelta_core::plan_hazard_lines(&planned),
-            args.color.into()
-        )
-    );
-
-    if planned.is_empty() {
-        eprintln!("no changes: the schemas already converge");
-        return Ok(ExitCode::SUCCESS);
+    // The script is written before the human summary, so a closed stderr
+    // can never cost the user the output file (item 11).
+    if !planned.is_empty() {
+        if args.json {
+            let json =
+                pgdelta_core::plan::render_json(&planned).context("rendering the JSON plan")?;
+            write_output(args, serde_json::to_string_pretty(&json)?.as_bytes())?;
+        } else {
+            let sql = pgdelta_core::plan::render_sql(&planned);
+            write_output(args, sql.as_bytes())?;
+        }
     }
 
-    if args.json {
-        let json = pgdelta_core::plan::render_json(&planned).context("rendering the JSON plan")?;
-        write_output(args, serde_json::to_string_pretty(&json)?.as_bytes())?;
-    } else {
-        let sql = pgdelta_core::plan::render_sql(&planned);
-        write_output(args, sql.as_bytes())?;
+    let summary = planned.summary();
+    report(&format!(
+        "{} statement(s): {} create, {} alter, {} drop\n",
+        summary.total, summary.creates, summary.alters, summary.drops
+    ));
+    report(&render_hazard_report(
+        &pgdelta_core::plan_hazard_lines(&planned),
+        args.color.into(),
+    ));
+    if planned.is_empty() {
+        report("no changes: the schemas already converge\n");
+        return Ok(ExitCode::SUCCESS);
     }
 
     if args.fail_on_hazard && summary.hazards > 0 {
@@ -236,12 +259,7 @@ fn write_output(args: &DiffArgs, bytes: &[u8]) -> Result<(), anyhow::Error> {
     if let Some(path) = &args.output {
         std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
     } else {
-        let stdout = std::io::stdout();
-        let mut handle = stdout.lock();
-        handle
-            .write_all(bytes)
-            .and_then(|()| handle.flush())
-            .context("writing the migration script to stdout")?;
+        write_stdout(bytes, "the migration script")?;
     }
     Ok(())
 }
@@ -252,7 +270,10 @@ fn run_inspect(args: &InspectArgs) -> Result<ExitCode, anyhow::Error> {
     let catalog = load_catalog_with_shadow(&spec, args.shadow.as_deref())
         .with_context(|| format!("loading source ({})", spec.describe()))?;
     let json = catalog.to_json();
-    println!("{}", serde_json::to_string_pretty(&json)?);
+    write_stdout(
+        format!("{}\n", serde_json::to_string_pretty(&json)?).as_bytes(),
+        "the catalog",
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -268,7 +289,10 @@ fn run_lint(args: &LintArgs) -> Result<ExitCode, anyhow::Error> {
     if args.json {
         let json = render_lint_json(&args.file.display().to_string(), &statements, &hazards)
             .context("rendering the lint JSON")?;
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        write_stdout(
+            format!("{}\n", serde_json::to_string_pretty(&json)?).as_bytes(),
+            "the lint report",
+        )?;
     } else {
         let lines: Vec<HazardLine> = statements
             .iter()
@@ -283,12 +307,12 @@ fn run_lint(args: &LintArgs) -> Result<ExitCode, anyhow::Error> {
                 )
             })
             .collect();
-        eprint!("{}", render_hazard_report(&lines, args.color.into()));
-        eprintln!(
-            "{} statement(s) analysed in {}",
+        report(&render_hazard_report(&lines, args.color.into()));
+        report(&format!(
+            "{} statement(s) analysed in {}\n",
             statements.len(),
             args.file.display()
-        );
+        ));
     }
 
     let total: usize = hazards.iter().map(Vec::len).sum();

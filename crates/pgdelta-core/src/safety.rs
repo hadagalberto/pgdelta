@@ -1158,7 +1158,7 @@ pub fn render_hazard_report(lines: &[HazardLine], color: ColorChoice) -> String 
                 HazardCategory::Locking => ("~", "33"),
             };
             out.push_str(&format!(
-                "  {} {} [{}]{} {}\n",
+                "  {} {} [{}] {}: {}\n",
                 paint(&format!("[{marker}]"), ansi),
                 line.location,
                 hazard.category.as_str(),
@@ -1445,7 +1445,12 @@ mod tests {
             h("DROP TABLE old;"),
         )];
         let plain = render_hazard_report(&lines, ColorChoice::Never);
-        assert!(plain.contains("[destructive]drop-table"));
+        // Item 11: a space after the category tag and a colon after the
+        // code. Hand-written from the format, not copied from the output.
+        let expected = "Hazards: 1 (1 destructive, 0 locking)\n  \
+            [!] statement 1 [destructive] drop-table: DROP TABLE removes every row in the \
+            table; the data cannot be recovered from the migration.\n      DROP TABLE old;\n";
+        assert_eq!(plain, expected);
         assert!(!plain.contains('\u{1b}'));
         let colored = render_hazard_report(&lines, ColorChoice::Always);
         assert!(colored.contains("\u{1b}[31m"));

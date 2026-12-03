@@ -162,3 +162,35 @@ fn always_color_emits_ansi_in_the_human_summary() {
     );
     remove(&file);
 }
+
+// Item 11: with `pgdelta diff ... -o out.sql 2>&1 | head -2` the reader
+// closes stderr early. The script must still be written (it is written
+// before the summary), and the closed stderr must not crash the process.
+#[test]
+fn output_file_is_written_even_if_stderr_closes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let from = dir.path().join("from.sql");
+    let to = dir.path().join("to.sql");
+    let out = dir.path().join("out.sql");
+    std::fs::write(&from, "CREATE TABLE old (id int);").unwrap();
+    std::fs::write(&to, "CREATE TABLE fresh (id int);").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pgdelta"))
+        .args(["diff", "--color", "never", "--from"])
+        .arg(&from)
+        .arg("--to")
+        .arg(&to)
+        .arg("-o")
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawning pgdelta");
+    drop(child.stderr.take());
+    let status = child.wait().expect("waiting for pgdelta");
+
+    let script = std::fs::read_to_string(&out).expect("out.sql must exist");
+    assert!(script.contains("CREATE TABLE \"public\".\"fresh\""), "{script}");
+    assert!(script.contains("DROP TABLE \"public\".\"old\""), "{script}");
+    assert_eq!(status.code(), Some(0), "a closed stderr is not an error");
+}
