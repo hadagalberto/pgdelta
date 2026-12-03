@@ -122,6 +122,20 @@ in `crates/pgdelta-core/src/naming.rs` with `REL_18_STABLE` GitHub URLs.
 * `CREATE INDEX CONCURRENTLY` cannot run inside a transaction block
   (`CREATE INDEX`, "Building Indexes Concurrently"), so those statements are
   emitted in a separate, clearly marked non-transactional section.
+* An index may be on a table, a partitioned table or a materialized view
+  (`CREATE INDEX`; `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs a unique
+  one). A materialized view's columns come from its query, which is not
+  modelled, so index columns are checked only when the view lists its
+  column names. The indexes are dropped with their view and created again
+  when the view is recreated.
+* `--rename table.old=new` also renames the table's constraints and
+  indexes whose names differ from the target's only by the table-name
+  prefix and whose definitions match (`old_pkey` becomes `new_pkey` with
+  `RENAME CONSTRAINT`), instead of dropping and re-adding them.
+* NOT NULL constraint names are not modelled. PostgreSQL 18 stores NOT NULL
+  as a named constraint (`<table>_<column>_not_null`), and a table or
+  column rename keeps the old name, exactly as a hand-written `RENAME`
+  does; pgdelta neither reports nor renames it.
 
 ### Ordering and apply semantics
 

@@ -472,8 +472,8 @@ async fn converge_case(
     // `pg_dump --schema-only` output (privileges included). pgdelta
     // introspection is only a diagnostic aid, never the convergence
     // authority.
-    let after_dump = dump_schema(from_url, &case.name);
-    let target_dump = dump_schema(to_url, &case.name);
+    let after_dump = without_renamed_not_null_names(&dump_schema(from_url, &case.name), case);
+    let target_dump = without_renamed_not_null_names(&dump_schema(to_url, &case.name), case);
     if after_dump != target_dump {
         return Err(format!(
             "{}: pg_dump --schema-only convergence failed (migrated vs target):\n{}",
@@ -482,6 +482,41 @@ async fn converge_case(
         ));
     }
     Ok(())
+}
+
+/// PostgreSQL 18 stores NOT NULL as a named constraint
+/// (`<table>_<column>_not_null`), and `ALTER TABLE ... RENAME` keeps that
+/// name, exactly as a hand-written rename would. pgdelta does not model
+/// NOT NULL constraint names (documented in docs/parser.md), so for cases
+/// with `--rename` hints only, a NOT NULL constraint whose name derives
+/// from a hinted old name is compared without its name (item 10b). Any
+/// other named NOT NULL still has to match byte for byte.
+fn without_renamed_not_null_names(dump: &str, case: &common::Case) -> String {
+    if case.options.renames.is_empty() {
+        return dump.to_owned();
+    }
+    let derived = |name: &str| {
+        name.ends_with("_not_null")
+            && case.options.renames.iter().any(|hint| {
+                name.starts_with(&format!("{}_", hint.old))
+                    || name.contains(&format!("_{}_not_null", hint.old))
+            })
+    };
+    dump.lines()
+        .map(|line| {
+            let Some(at) = line.find(" CONSTRAINT ") else {
+                return line.to_owned();
+            };
+            let rest = &line[at + " CONSTRAINT ".len()..];
+            match rest.split_once(" NOT NULL") {
+                Some((name, tail)) if derived(name.trim_matches('"')) => {
+                    format!("{} NOT NULL{tail}", &line[..at])
+                }
+                _ => line.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The first differing line of two dumps, with a little context.
