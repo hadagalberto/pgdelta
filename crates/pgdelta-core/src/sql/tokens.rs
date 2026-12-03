@@ -36,16 +36,33 @@ impl StatementTokens {
 /// Semicolons inside string literals, quoted identifiers or dollar-quoted
 /// strings are single tokens and never split statements. Whitespace is
 /// dropped (comments are not semantically relevant to the catalog model).
+///
+/// A backslash that starts a statement begins a psql meta-command, which
+/// runs to the end of its line and has no semicolon (psql docs, "Meta-
+/// Commands"). `pg_dump` 17.6+/18 writes `\restrict <key>` and
+/// `\unrestrict <key>` lines; they are skipped like the session `SET`s.
 pub(crate) fn split_statements(
     sql: &str,
 ) -> Result<Vec<StatementTokens>, sqlparser::tokenizer::TokenizerError> {
     let mut tokens = Vec::new();
+    let mut meta_command_line: Option<u64> = None;
+    let mut at_statement_start = true;
     for tok in
         sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location()?
     {
-        if !matches!(tok.token, Token::Whitespace(_)) {
-            tokens.push(tok.token);
+        if matches!(tok.token, Token::Whitespace(_)) {
+            continue;
         }
+        if meta_command_line == Some(tok.span.start.line) {
+            continue;
+        }
+        meta_command_line = None;
+        if at_statement_start && tok.token == Token::Backslash {
+            meta_command_line = Some(tok.span.start.line);
+            continue;
+        }
+        at_statement_start = tok.token == Token::SemiColon;
+        tokens.push(tok.token);
     }
 
     let mut statements = Vec::new();

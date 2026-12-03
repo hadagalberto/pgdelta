@@ -10,6 +10,10 @@
 //! 2. **Parity** — introspect a database built from `to.sql` and assert its
 //!    model equals the model produced by parsing the same SQL file.
 //!
+//! A further test loads real `pg_dump --schema-only` output (owners and
+//! privileges included) as a declarative source and compares it with the
+//! live model, so the dump format itself is covered for every case.
+//!
 //! A third test checks shadow mode: the SQL-file model must equal the model
 //! obtained by executing the same SQL in a shadow database and introspecting
 //! it. Cases whose `min_pg_version.txt` exceeds the server version are
@@ -364,8 +368,18 @@ fn normalize_for_comparison(catalog: &mut pgdelta_core::Catalog) {
 ///
 /// `{url}` and `{db}` are substituted from the test database URL.
 fn dump_schema(url: &str, context: &str) -> String {
-    let template = std::env::var("PGDELTA_TEST_PGDUMP")
+    normalize_dump(&run_pg_dump(url, context, false))
+}
+
+/// Runs the configured `pg_dump` command and returns its raw output. With
+/// `with_owners`, `--no-owner` is removed so the output carries the
+/// `ALTER ... OWNER TO` statements a real dump has.
+fn run_pg_dump(url: &str, context: &str, with_owners: bool) -> String {
+    let mut template = std::env::var("PGDELTA_TEST_PGDUMP")
         .unwrap_or_else(|_| "pg_dump --schema-only --no-owner {url}".to_owned());
+    if with_owners {
+        template = template.replace(" --no-owner", "");
+    }
     let database = url
         .rsplit('/')
         .next()
@@ -385,7 +399,7 @@ fn dump_schema(url: &str, context: &str) -> String {
         "{context}: pg_dump failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    normalize_dump(&String::from_utf8_lossy(&output.stdout))
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Removes representation-only lines from a `pg_dump` stream. PostgreSQL 18
@@ -673,6 +687,70 @@ async fn sql_file_model_matches_live_model() {
     drop_database(&admin, &database).await;
     admin_driver.abort();
     report_failures("SQL-file/live parity", &failures);
+}
+
+/// `pg_dump --schema-only` output is a supported declarative source: for
+/// every case, build `to.sql`, dump it with owners and privileges, load the
+/// dump with pgdelta and compare the result with the live introspection.
+///
+/// When `PGDELTA_TEST_DUMP_DIR` is set, each raw dump is written there (CI
+/// uploads the PostgreSQL 17 ones as an artifact; one of them is committed
+/// as `tests/fixtures/pg_dump_17_schema.sql` for the offline test).
+#[tokio::test]
+async fn pg_dump_output_loads_and_matches_live() {
+    let Some(base) = test_url() else {
+        return;
+    };
+    let (admin, admin_driver) = connect_test(&base).await;
+    let major = supported_major(&admin).await;
+    let database = run_suffix("pgdelta_dumpin");
+    create_database(&admin, &database).await;
+    let url = with_database(&base, &database);
+    let (client, driver) = connect_test(&url).await;
+    let dump_dir = std::env::var("PGDELTA_TEST_DUMP_DIR").ok();
+
+    let mut failures = Vec::new();
+    for case in common::load_cases() {
+        if case.min_pg_version > major {
+            continue;
+        }
+        println!("pg_dump input {}", case.name);
+        reset_database(&client).await;
+        ensure_roles(&client, &case.to_sql).await;
+        apply_sql(&client, &case.to_sql, &case.name).await;
+        let mut live = introspect(&client)
+            .await
+            .unwrap_or_else(|error| panic!("introspecting {}: {error}", case.name));
+        let dump = run_pg_dump(&url, &case.name, true);
+        if let Some(dir) = &dump_dir {
+            std::fs::create_dir_all(dir).expect("creating the dump directory");
+            std::fs::write(
+                std::path::Path::new(dir).join(format!("{}.sql", case.name)),
+                &dump,
+            )
+            .expect("writing a dump");
+        }
+        let context = format!("{}: pg_dump input", case.name);
+        let mut parsed = match catalog_from_sql(&dump, "pg_dump") {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                failures.push(format!("{context}: the dump does not load: {error}"));
+                continue;
+            }
+        };
+        normalize_for_comparison(&mut live);
+        normalize_for_comparison(&mut parsed);
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::assert_equivalent(&live, &parsed, &context);
+        })) {
+            failures.push(panic_message(&panic, &context));
+        }
+    }
+    drop(client);
+    driver.abort();
+    drop_database(&admin, &database).await;
+    admin_driver.abort();
+    report_failures("pg_dump input", &failures);
 }
 
 fn panic_message(panic: &Box<dyn std::any::Any + Send>, context: &str) -> String {

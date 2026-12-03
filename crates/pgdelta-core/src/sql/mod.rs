@@ -155,6 +155,17 @@ pub(crate) enum ParsedStatement {
     /// `START TRANSACTION`, `END` — the policy is documented in
     /// `docs/parser.md`).
     SessionOp,
+    /// `ALTER <kind> name OWNER TO role`, as `pg_dump` writes for every
+    /// object. Ownership is not part of the model: the statement is
+    /// accepted (after checking the object exists) and otherwise ignored.
+    OwnerTo {
+        /// Object kind keyword(s), upper case (`TABLE`, `MATERIALIZED
+        /// VIEW`, ...).
+        kind: String,
+        /// Object name parts as written (routines: without the argument
+        /// list).
+        name: Vec<String>,
+    },
 
     // ---- Milestone 2 object kinds -------------------------------------
     /// `CREATE TYPE` / `CREATE DOMAIN` (a domain is a [`PgType`] variant).
@@ -513,6 +524,14 @@ fn parse_statement(source: &str, index: usize, stmt: &StatementTokens) -> Result
             ));
         }
     };
+    if keyword == "SELECT" && is_session_select(&stmt.tokens) {
+        return Ok(ParsedStatement::SessionOp);
+    }
+    if keyword == "ALTER"
+        && let Some(owner) = parse_owner_to(&stmt.tokens)
+    {
+        return Ok(owner);
+    }
     // Consume the verb so every sub-parser starts on its own grammar.
     cursor.advance(1);
     match keyword.as_str() {
@@ -537,6 +556,80 @@ fn parse_statement(source: &str, index: usize, stmt: &StatementTokens) -> Result
         )),
         _ => misc::parse_misc(source, index, stmt, &text),
     }
+}
+
+/// `SELECT [pg_catalog.]set_config(...)` and `SELECT [pg_catalog.]setval(...)`
+/// as `pg_dump` writes them: the first sets a session parameter
+/// (`search_path` in every dump), the second sets a sequence's current
+/// value, which is data rather than schema. Any other `SELECT` is still
+/// rejected.
+fn is_session_select(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+    use sqlparser::tokenizer::Token;
+    let word = |n: usize| match tokens.get(n) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    let function_at =
+        if word(1).as_deref() == Some("pg_catalog") && tokens.get(2) == Some(&Token::Period) {
+            3
+        } else {
+            1
+        };
+    matches!(word(function_at).as_deref(), Some("set_config" | "setval"))
+        && tokens.get(function_at + 1) == Some(&Token::LParen)
+        && tokens.last() == Some(&Token::RParen)
+}
+
+/// Recognises `ALTER <kind> <name> OWNER TO <role>` for the object kinds
+/// `pg_dump` emits it for.
+fn parse_owner_to(tokens: &[sqlparser::tokenizer::Token]) -> Option<ParsedStatement> {
+    use sqlparser::tokenizer::Token;
+    let upper = |token: &Token| match token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let n = tokens.len();
+    if n < 6
+        || upper(&tokens[n - 3]).as_deref() != Some("OWNER")
+        || upper(&tokens[n - 2]).as_deref() != Some("TO")
+        || !matches!(tokens[n - 1], Token::Word(_))
+    {
+        return None;
+    }
+    let first = upper(&tokens[1])?;
+    let (kind, name_start) = match first.as_str() {
+        "MATERIALIZED" | "FOREIGN" => (format!("{first} {}", upper(&tokens[2])?), 3),
+        "TABLE" | "VIEW" | "SEQUENCE" | "SCHEMA" | "TYPE" | "DOMAIN" | "FUNCTION" | "PROCEDURE"
+        | "AGGREGATE" | "COLLATION" | "TEXT" | "EVENT" | "PUBLICATION" | "SUBSCRIPTION"
+        | "CONVERSION" | "OPERATOR" | "STATISTICS" | "LANGUAGE" | "LARGE" | "SERVER"
+        | "TABLESPACE" | "DATABASE" => (first, 2),
+        _ => return None,
+    };
+    // `ALTER TABLE ONLY name` is not written with OWNER TO, but accept it.
+    let mut index = name_start;
+    if upper(&tokens[index]).as_deref() == Some("ONLY") {
+        index += 1;
+    }
+    let mut name = Vec::new();
+    while index < n - 3 {
+        match &tokens[index] {
+            Token::Word(w) => name.push(if w.quote_style.is_some() {
+                w.value.clone()
+            } else {
+                w.value.to_ascii_lowercase()
+            }),
+            Token::Period => {}
+            // A routine signature follows the name; it is not needed to
+            // ignore the ownership change.
+            Token::LParen => break,
+            _ => return None,
+        }
+        index += 1;
+    }
+    if name.is_empty() {
+        return None;
+    }
+    Some(ParsedStatement::OwnerTo { kind, name })
 }
 
 /// Dispatches `CREATE` statements: `INDEX` (with optional `UNIQUE`

@@ -148,10 +148,59 @@ fn apply_statement(
             apply_alter_index_rename(catalog, source, index, name, new_name)
         }
         ParsedStatement::SessionOp => Ok(()),
+        ParsedStatement::OwnerTo { kind, name } => {
+            apply_owner_to(catalog, source, index, kind, name)
+        }
         // Milestone-2 object statements (types, sequences, views, routines,
         // triggers, policies, comments, grants and partitioning) are applied
         // by the dedicated module; old statements are all matched above.
         _ => crate::apply_objects::apply_statement(catalog, source, index, stmt),
+    }
+}
+
+/// Ownership is not modelled, but an `OWNER TO` naming a relation, type or
+/// schema that does not exist is still an error (PostgreSQL would reject
+/// it), so a typo in a dump-derived source is not silently accepted.
+fn apply_owner_to(
+    catalog: &Catalog,
+    source: &str,
+    index: usize,
+    kind: &str,
+    name: &[String],
+) -> Result<()> {
+    let key = resolve_name(name);
+    let exists = match kind {
+        // `ALTER TABLE` also accepts views and sequences (ALTER TABLE docs:
+        // "most forms of ALTER TABLE ... can be used with any relation").
+        "TABLE" => {
+            catalog.tables.contains_key(&key)
+                || catalog.views.contains_key(&key)
+                || catalog.sequences.contains_key(&key)
+        }
+        "FOREIGN TABLE" => catalog.tables.contains_key(&key),
+        "VIEW" | "MATERIALIZED VIEW" => catalog.views.contains_key(&key),
+        "SEQUENCE" => catalog.sequences.contains_key(&key),
+        "TYPE" | "DOMAIN" => catalog.types.contains_key(&key),
+        "SCHEMA" => {
+            name.len() == 1
+                && (name[0] == crate::model::PUBLIC_SCHEMA
+                    || catalog.schemas.contains_key(&name[0]))
+        }
+        _ => true,
+    };
+    if exists {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            source,
+            index,
+            format!(
+                "{} {} does not exist",
+                kind.to_ascii_lowercase(),
+                name.join(".")
+            ),
+            "ALTER ... OWNER TO",
+        ))
     }
 }
 

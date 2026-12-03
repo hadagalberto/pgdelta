@@ -80,6 +80,7 @@ jobs:
     env:
       PGDELTA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres${{ matrix.tls && '?sslmode=require' || '' }}
       PGDELTA_TEST_EXPECT_TLS: ${{ matrix.tls && '1' || '0' }}
+      PGDELTA_TEST_DUMP_DIR: ${{ github.workspace }}/pg-dumps
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -124,3 +125,13 @@ jobs:
         env:
           PGDELTA_TEST_PGDUMP: /usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}
         run: cargo test --workspace -- --nocapture --test-threads=1
+      - name: Upload pg_dump outputs (PostgreSQL 17)
+        # Raw dumps of every case, used to refresh the offline fixture
+        # tests/fixtures/pg_dump_17_schema.sql.
+        if: always() && matrix.postgres == '17' && !matrix.tls
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-dumps-17
+          path: pg-dumps/
+          if-no-files-found: warn
+          retention-days: 14
