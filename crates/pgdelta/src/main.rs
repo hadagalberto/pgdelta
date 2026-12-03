@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pgdelta_core::{
     ColorChoice, HazardLine, PlanOptions, SourceSpec, StatementInput, analyze_statements,
     load_catalog_with_shadow, parse_rename_hint, plan_with_options, render_hazard_report,
-    render_lint_json,
+    render_lint_json, source::redact,
 };
 
 /// Exit code used when an operational error occurred.
@@ -95,11 +95,13 @@ enum Commands {
 #[derive(clap::Args)]
 struct DiffArgs {
     /// Source the migration starts from: a `.sql` file, a directory of
-    /// `.sql` files, or a `postgres://` URL.
-    #[arg(long)]
+    /// `.sql` files, or a `postgres://` URL. Read from `PGDELTA_FROM` when
+    /// omitted, which keeps a URL with a password out of `ps` output.
+    #[arg(long, env = "PGDELTA_FROM", hide_env_values = true)]
     from: String,
-    /// Source the migration converges to: same forms as `--from`.
-    #[arg(long)]
+    /// Source the migration converges to: same forms as `--from`. Read
+    /// from `PGDELTA_TO` when omitted.
+    #[arg(long, env = "PGDELTA_TO", hide_env_values = true)]
     to: String,
     /// Apply SQL sources to a fresh database on this server and introspect
     /// the result instead of parsing them in-process.
@@ -158,10 +160,10 @@ struct LintArgs {
 }
 
 fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
-    let from_spec =
-        SourceSpec::parse(&args.from).with_context(|| format!("parsing --from {:?}", args.from))?;
-    let to_spec =
-        SourceSpec::parse(&args.to).with_context(|| format!("parsing --to {:?}", args.to))?;
+    let from_spec = SourceSpec::parse(&args.from)
+        .with_context(|| format!("parsing --from {:?}", redact(&args.from)))?;
+    let to_spec = SourceSpec::parse(&args.to)
+        .with_context(|| format!("parsing --to {:?}", redact(&args.to)))?;
 
     let renames = args
         .renames
@@ -236,7 +238,7 @@ fn write_output(args: &DiffArgs, bytes: &[u8]) -> Result<(), anyhow::Error> {
 
 fn run_inspect(args: &InspectArgs) -> Result<ExitCode, anyhow::Error> {
     let spec = SourceSpec::parse(&args.source)
-        .with_context(|| format!("parsing source {:?}", args.source))?;
+        .with_context(|| format!("parsing source {:?}", redact(&args.source)))?;
     let catalog = load_catalog_with_shadow(&spec, args.shadow.as_deref())
         .with_context(|| format!("loading source ({})", spec.describe()))?;
     let json = catalog.to_json();

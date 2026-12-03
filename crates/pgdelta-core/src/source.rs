@@ -32,12 +32,18 @@ pub enum SourceSpec {
     SqlDir(PathBuf),
 }
 
-/// Replaces the password in a connection URL's userinfo with `***`.
+/// Replaces every password in a connection string with `***`.
 ///
 /// Errors, JSON documents and plan headers routinely include the source
 /// description; echoing a credential there would leak it into terminals and
 /// CI logs. Everything except the password is preserved, including a
 /// percent-encoded password, a missing password and URLs without userinfo.
+///
+/// The userinfo is located exactly like `tokio-postgres` locates it (the
+/// text before the *first* `@` after `://`, split at the first `:`), so a
+/// password containing a raw `/`, `?` or `#` is still redacted: redaction
+/// fails closed rather than open. `password=` parameters (URL query or
+/// `key=value` form) are redacted as well.
 ///
 /// ```
 /// use pgdelta_core::source::redact;
@@ -52,18 +58,64 @@ pub enum SourceSpec {
 /// ```
 #[must_use]
 pub fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+    let userinfo_redacted = match url.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@') {
+            Some((userinfo, host)) => match userinfo.split_once(':') {
+                Some((user, _password)) => format!("{scheme}://{user}:***@{host}"),
+                None => url.to_owned(),
+            },
+            None => url.to_owned(),
+        },
+        None => url.to_owned(),
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    let Some((user, _password)) = userinfo.split_once(':') else {
-        return url.to_owned();
-    };
-    format!("{scheme}://{user}:***@{host}{tail}")
+    redact_password_parameters(&userinfo_redacted)
+}
+
+/// Redacts the value of every `password=` parameter, whether it is a URL
+/// query parameter (ends at `&`) or a libpq `key=value` pair (ends at
+/// whitespace, or at the closing quote of a quoted value).
+fn redact_password_parameters(text: &str) -> String {
+    const KEY: &str = "password=";
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while let Some(found) = lower[index..].find(KEY) {
+        let start = index + found;
+        let boundary = start == 0
+            || matches!(
+                text.as_bytes()[start - 1],
+                b'?' | b'&' | b' ' | b'\t' | b'\n'
+            );
+        let value_start = start + KEY.len();
+        out.push_str(&text[index..value_start]);
+        if !boundary {
+            index = value_start;
+            continue;
+        }
+        let rest = &text[value_start..];
+        let value_len = if let Some(quoted) = rest.strip_prefix('\'') {
+            // A quoted libpq value ends at the first unescaped quote.
+            let mut end = quoted.len();
+            let mut escaped = false;
+            for (offset, c) in quoted.char_indices() {
+                match c {
+                    '\\' if !escaped => escaped = true,
+                    '\'' if !escaped => {
+                        end = offset + 1;
+                        break;
+                    }
+                    _ => escaped = false,
+                }
+            }
+            1 + end
+        } else {
+            rest.find(['&', ' ', '\t', '\n', '#']).unwrap_or(rest.len())
+        };
+        out.push_str("***");
+        index = value_start + value_len;
+    }
+    out.push_str(&text[index..]);
+    out
 }
 
 impl SourceSpec {
@@ -99,7 +151,7 @@ impl SourceSpec {
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            SourceSpec::Postgres(url) => url.clone(),
+            SourceSpec::Postgres(url) => redact(url),
             SourceSpec::SqlFile(p) => p.display().to_string(),
             SourceSpec::SqlDir(p) => format!("{}/ (directory)", p.display()),
         }
@@ -406,4 +458,48 @@ fn collect_sql_files(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files.into_iter().map(|(_, p)| p).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    /// Expected values are written by hand from the URI grammar libpq and
+    /// tokio-postgres accept: `postgres://user:password@host/db?k=v`.
+    #[test]
+    fn redact_handles_urlencoded_and_missing_passwords() {
+        let cases = [
+            (
+                "postgres://bob:S3cretPW@127.0.0.1:1/db",
+                "postgres://bob:***@127.0.0.1:1/db",
+            ),
+            // Percent-encoded password.
+            (
+                "postgresql://bob:p%40ss%2Fw@db/app?sslmode=require",
+                "postgresql://bob:***@db/app?sslmode=require",
+            ),
+            // A raw '/', '?' or '#' in the password must not end the
+            // userinfo early (tokio-postgres splits at the first '@').
+            ("postgres://bob:a/b?c#d@db/app", "postgres://bob:***@db/app"),
+            // No password, no userinfo: unchanged.
+            ("postgres://bob@db/app", "postgres://bob@db/app"),
+            ("postgres://db/app", "postgres://db/app"),
+            // Password as a query parameter or a key=value pair.
+            (
+                "postgres://bob@db/app?password=S3cret&sslmode=require",
+                "postgres://bob@db/app?password=***&sslmode=require",
+            ),
+            (
+                "host=db user=bob password=S3cret dbname=app",
+                "host=db user=bob password=*** dbname=app",
+            ),
+            (
+                "host=db password='S3 cret' dbname=app",
+                "host=db password=*** dbname=app",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact(input), expected, "redacting {input:?}");
+        }
+    }
 }
