@@ -482,16 +482,27 @@ pub(crate) fn diff(from: &Catalog, to: &Catalog) -> Vec<Change> {
     // INCLUDE, opclass, collation, NULLS [NOT] DISTINCT, ...) is a
     // different object in PostgreSQL's catalog: it must be dropped and
     // recreated (PostgreSQL docs, CREATE INDEX / DROP INDEX).
+    //
+    // An index on a materialized view also dies with it (item 8): when the
+    // view is dropped or recreated, its indexes get no DROP INDEX, and the
+    // ones the target keeps are created again after the new view.
+    let recreated_views = views_to_recreate(from, to);
+    let relation_gone = |schema: &str, relation: &str| {
+        let key = (schema.to_owned(), relation.to_owned());
+        dropped_tables.contains(&key)
+            || (from.views.contains_key(&key)
+                && (recreated_views.contains(&key) || !to.views.contains_key(&key)))
+    };
     for index in to.indexes.values() {
         let key = (index.schema.clone(), index.name.clone());
-        let table_dropped = dropped_tables.contains(&(index.schema.clone(), index.table.clone()));
-        if table_dropped {
+        if dropped_tables.contains(&(index.table_schema.clone(), index.table.clone())) {
             continue;
         }
-        if from
-            .indexes
-            .get(&key)
-            .is_some_and(|old| index_definition_eq(old, index))
+        if !relation_gone(&index.table_schema, &index.table)
+            && from
+                .indexes
+                .get(&key)
+                .is_some_and(|old| index_definition_eq(old, index))
         {
             continue;
         }
@@ -501,7 +512,7 @@ pub(crate) fn diff(from: &Catalog, to: &Catalog) -> Vec<Change> {
     }
     for (schema, name) in from.indexes.keys() {
         let old = &from.indexes[&(schema.clone(), name.clone())];
-        let table_dropped = dropped_tables.contains(&(schema.clone(), old.table.clone()));
+        let table_dropped = relation_gone(&old.table_schema, &old.table);
         let unchanged = to
             .indexes
             .get(&(schema.clone(), name.clone()))
@@ -531,8 +542,9 @@ fn index_definition_eq(a: &Index, b: &Index) -> bool {
     a == b
 }
 
-/// Diffs the object collections other than schemas, extensions, tables and indexes.
-fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
+/// Views dropped and recreated by the plan (their definition changes, they
+/// read a table whose column type changes, or they read such a view).
+fn views_to_recreate(from: &Catalog, to: &Catalog) -> BTreeSet<(String, String)> {
     // Tables whose column type/collation changed. A view reading such a
     // table caches the column's type in its stored target list, so it must
     // be dropped and recreated around the ALTER COLUMN ... TYPE statement.
@@ -587,6 +599,12 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
             break;
         }
     }
+    recreate_views
+}
+
+/// Diffs the object collections other than schemas, extensions, tables and indexes.
+fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
+    let recreate_views = views_to_recreate(from, to);
 
     // ---- Types -----------------------------------------------------------
     for (key, target) in &to.types {

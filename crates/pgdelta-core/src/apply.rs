@@ -1927,25 +1927,52 @@ fn apply_create_index(
 ) -> Result<()> {
     let (table_schema, table_name) = resolve_name(&raw.table);
     catalog.ensure_schema(&table_schema);
-    let table = catalog
-        .table(&table_schema, &table_name)
-        .ok_or_else(|| {
-            Error::invalid(
+    // CREATE INDEX docs: the target is "the table (possibly
+    // schema-qualified) to be indexed", and materialized views can be
+    // indexed too (CREATE MATERIALIZED VIEW docs; REFRESH ... CONCURRENTLY
+    // needs a unique index). A matview's output columns come from its
+    // query, which is not modelled, so they are only checked when the view
+    // names them explicitly (item 8).
+    let column_names: Option<Vec<String>> = if let Some(table) =
+        catalog.table(&table_schema, &table_name)
+    {
+        Some(table.columns.iter().map(|c| c.name.clone()).collect())
+    } else if let Some(view) = catalog
+        .views
+        .get(&(table_schema.clone(), table_name.clone()))
+    {
+        if !view.materialized {
+            return Err(Error::invalid(
                 source,
                 index,
                 format!(
-                    "relation {:?} does not exist (CREATE INDEX requires an existing table)",
+                    "cannot create index on view {:?} (only tables and materialized views can be indexed)",
                     format!("{table_schema}.{table_name}")
                 ),
                 "CREATE INDEX",
-            )
-        })?
-        .clone();
-    let column_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+            ));
+        }
+        (!view.columns.is_empty()).then(|| view.columns.clone())
+    } else {
+        return Err(Error::invalid(
+            source,
+            index,
+            format!(
+                "relation {:?} does not exist (CREATE INDEX requires an existing table or materialized view)",
+                format!("{table_schema}.{table_name}")
+            ),
+            "CREATE INDEX",
+        ));
+    };
+    let missing = |name: &String| {
+        column_names
+            .as_ref()
+            .is_some_and(|names| !names.contains(name))
+    };
 
     for elem in &raw.columns {
         if let IndexElemKind::Column(c) = &elem.kind
-            && !column_names.contains(c)
+            && missing(c)
         {
             return Err(Error::invalid(
                 source,
@@ -1956,7 +1983,7 @@ fn apply_create_index(
         }
     }
     for inc in &raw.include {
-        if !column_names.contains(inc) {
+        if missing(inc) {
             return Err(Error::invalid(
                 source,
                 index,

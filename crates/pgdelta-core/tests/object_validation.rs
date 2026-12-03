@@ -394,3 +394,64 @@ fn no_milestone_wording_in_errors() {
         }
     }
 }
+
+// Item 8: CREATE INDEX docs name "the table ... to be indexed", and
+// materialized views can be indexed too (REFRESH MATERIALIZED VIEW
+// CONCURRENTLY even requires a unique index). Plain views cannot.
+#[test]
+fn indexes_on_materialized_views_are_modelled() {
+    let catalog = valid(
+        "CREATE TABLE t (a integer, b integer);\
+         CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t;\
+         CREATE UNIQUE INDEX mv_a ON mv (a);",
+    );
+    let index = &catalog.indexes[&("public".to_owned(), "mv_a".to_owned())];
+    assert_eq!(index.table, "mv");
+    assert!(index.unique);
+
+    invalid(
+        "CREATE TABLE t (a integer);\
+         CREATE VIEW v AS SELECT a FROM t;\
+         CREATE INDEX v_a ON v (a);",
+        "cannot create index on view",
+    );
+    // With an explicit column list the matview's columns are known.
+    invalid(
+        "CREATE TABLE t (a integer);\
+         CREATE MATERIALIZED VIEW mv (x) AS SELECT a FROM t;\
+         CREATE INDEX mv_a ON mv (a);",
+        "column \"a\" does not exist",
+    );
+}
+
+// Item 8: the indexes go with their materialized view on DROP (so the name
+// is free again) and follow it on RENAME / SET SCHEMA, like a table's.
+#[test]
+fn matview_indexes_follow_drop_rename_and_set_schema() {
+    let catalog = valid(
+        "CREATE TABLE t (a integer);\
+         CREATE MATERIALIZED VIEW mv AS SELECT a FROM t;\
+         CREATE INDEX mv_a ON mv (a);\
+         DROP MATERIALIZED VIEW mv;\
+         CREATE INDEX mv_a ON t (a);",
+    );
+    assert_eq!(
+        catalog.indexes[&("public".to_owned(), "mv_a".to_owned())].table,
+        "t"
+    );
+
+    let catalog = valid(
+        "CREATE SCHEMA s;\
+         CREATE TABLE t (a integer);\
+         CREATE MATERIALIZED VIEW mv AS SELECT a FROM t;\
+         CREATE INDEX mv_a ON mv (a);\
+         ALTER MATERIALIZED VIEW mv RENAME TO mv2;\
+         ALTER MATERIALIZED VIEW mv2 SET SCHEMA s;",
+    );
+    let index = &catalog.indexes[&("s".to_owned(), "mv_a".to_owned())];
+    assert_eq!(
+        (index.table_schema.as_str(), index.table.as_str()),
+        ("s", "mv2")
+    );
+    assert_eq!(catalog.indexes.len(), 1);
+}

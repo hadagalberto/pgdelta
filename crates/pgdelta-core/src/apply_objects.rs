@@ -207,6 +207,10 @@ pub(crate) fn apply_statement(
                     }
                 }
                 catalog.views.remove(&key);
+                // A materialized view's indexes are dropped with it.
+                catalog
+                    .indexes
+                    .retain(|_, idx| !(idx.table_schema == schema && idx.table == name));
                 catalog
                     .triggers
                     .retain(|(s, t, _), _| !(s == &schema && t == &name));
@@ -1053,6 +1057,25 @@ fn apply_alter_view(
                 ensure_relation_free(catalog, &s, &view.name, source, index, "ALTER VIEW")?;
                 view.schema.clone_from(&s);
                 catalog.ensure_schema(&s);
+            }
+            // Indexes reference their materialized view by OID, so they
+            // follow a rename; SET SCHEMA moves them along (ALTER TABLE
+            // docs, SET SCHEMA: "associated indexes ... are moved as well").
+            let moved: Vec<_> = catalog
+                .indexes
+                .iter()
+                .filter(|(_, idx)| idx.table_schema == schema && idx.table == view_name)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for old_key in moved {
+                if let Some(mut idx) = catalog.indexes.remove(&old_key) {
+                    idx.table.clone_from(&view.name);
+                    idx.table_schema.clone_from(&view.schema);
+                    idx.schema.clone_from(&view.schema);
+                    catalog
+                        .indexes
+                        .insert((idx.schema.clone(), idx.name.clone()), idx);
+                }
             }
             catalog
                 .views

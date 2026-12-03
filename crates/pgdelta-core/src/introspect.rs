@@ -104,10 +104,11 @@ pub async fn introspect(client: &Client) -> Result<Catalog> {
     let column_numbers = introspect_columns(client, &mut catalog).await?;
     introspect_identity_options(client, &mut catalog).await?;
     introspect_constraints(client, &mut catalog, major, &column_numbers).await?;
-    introspect_indexes(client, &mut catalog, major).await?;
     introspect_types(client, &mut catalog).await?;
     introspect_sequences(client, &mut catalog).await?;
     introspect_views(client, &mut catalog).await?;
+    // After views: an index may be on a materialized view.
+    introspect_indexes(client, &mut catalog, major).await?;
     introspect_routines(client, &mut catalog).await?;
     introspect_triggers(client, &mut catalog).await?;
     introspect_policies(client, &mut catalog).await?;
@@ -796,7 +797,12 @@ async fn introspect_indexes(client: &Client, catalog: &mut Catalog, major: i32) 
                 i.indnkeyatts, i.indclass::oid[], i.indoption::int2[], \
                 pg_get_expr(i.indexprs, i.indrelid) AS exprs, \
                 pg_get_expr(i.indpred, i.indrelid) AS predicate, am.amname, \
-                {nulls_column}, rel.reloptions::text[], ts.nspname AS tablespace \
+                {nulls_column}, rel.reloptions::text[], ts.nspname AS tablespace, \
+                ARRAY(SELECT a.attname::text \
+                      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+                      LEFT JOIN pg_attribute a \
+                        ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                      ORDER BY k.ord) AS attnames \
          FROM pg_index i \
          JOIN pg_class ic ON ic.oid = i.indexrelid \
          JOIN pg_class tc ON tc.oid = i.indrelid \
@@ -805,7 +811,7 @@ async fn introspect_indexes(client: &Client, catalog: &mut Catalog, major: i32) 
          LEFT JOIN pg_namespace ts ON ts.oid = ic.reltablespace \
          LEFT JOIN LATERAL (SELECT reloptions FROM pg_class WHERE oid = i.indexrelid) rel ON TRUE \
          WHERE NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid) \
-           AND tc.relkind IN ('r', 'p', 'f') \
+           AND tc.relkind IN ('r', 'p', 'f', 'm') \
            AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' \
            AND n.nspname NOT LIKE 'pg\\_%' \
          ORDER BY n.nspname, ic.relname"
@@ -846,17 +852,16 @@ async fn introspect_indexes(client: &Client, catalog: &mut Catalog, major: i32) 
         let with: Option<Vec<String>> = row.get(12);
         let with = with.unwrap_or_default();
         let tablespace: Option<String> = row.get(13);
-
-        let table_columns = catalog.table(&schema, &table).map(|t| {
-            t.columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| ((index + 1) as i16, column.name.clone()))
-                .collect::<BTreeMap<i16, String>>()
-        });
-        let Some(table_columns) = table_columns else {
+        // Column names straight from pg_attribute (NULL for an expression
+        // slot): an index may be on a materialized view, whose columns are
+        // not modelled (item 8), and attnum is not the column's position
+        // once a column has been dropped.
+        let attnames: Vec<Option<String>> = row.get(14);
+        let column_at = |position: usize| attnames.get(position).cloned().flatten();
+        let relation = (schema.clone(), table.clone());
+        if !catalog.tables.contains_key(&relation) && !catalog.views.contains_key(&relation) {
             continue;
-        };
+        }
         let mut columns = Vec::new();
         let expression_texts: Vec<String> = exprs.map_or_else(Vec::new, |text| {
             // pg_get_indexdef's expression list is comma-separated at the
@@ -876,7 +881,7 @@ async fn introspect_indexes(client: &Client, catalog: &mut Catalog, major: i32) 
                 expression_index += 1;
                 IndexElemKind::Expression(expr(&text))
             } else {
-                IndexElemKind::Column(table_columns.get(attnum).cloned().unwrap_or_default())
+                IndexElemKind::Column(column_at(position).unwrap_or_default())
             };
             // indoption bit 0 = DESC, bit 1 = NULLS FIRST. NULLS FIRST is
             // the default for DESC and NULLS LAST for ASC; only an explicit
@@ -904,10 +909,8 @@ async fn introspect_indexes(client: &Client, catalog: &mut Catalog, major: i32) 
                 },
             });
         }
-        let include = indkey
-            .iter()
-            .skip(nkeyatts as usize)
-            .filter_map(|num| table_columns.get(num).cloned())
+        let include = (nkeyatts as usize..indkey.len())
+            .filter_map(column_at)
             .collect();
         catalog.indexes.insert(
             (schema.clone(), name.clone()),
