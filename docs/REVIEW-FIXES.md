@@ -1,5 +1,8 @@
 # Independent review findings — fixes
 
+> Historical record of the milestone 6 review fixes. Later changes are
+> tracked in [IMPROVEMENTS-2026-12.md](IMPROVEMENTS-2026-12.md).
+
 Milestone 6, 2026-11-20. Every item was reproduced by a regression test
 written **before** the corresponding code change, with a hand-derived
 expected value (PostgreSQL documentation / SPEC / explicit reasoning in the

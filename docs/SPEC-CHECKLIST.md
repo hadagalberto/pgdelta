@@ -1,5 +1,9 @@
 # SPEC checklist — milestone 5 (audit and hardening)
 
+> Historical record of the milestone 5 audit; counts and commands below are
+> as of that milestone. Later changes are tracked in
+> [IMPROVEMENTS-2026-12.md](IMPROVEMENTS-2026-12.md) and the CHANGELOG.
+
 Source of truth: [`SPEC.md`](../SPEC.md), re-read line by line on 2026-11-20.
 Every item below was **run**, not assumed. Commands were executed from the
 repository root on `x86_64-pc-windows-msvc`; the live-database items are

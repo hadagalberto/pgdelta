@@ -54,8 +54,9 @@ The items of the December 2026 review, with their tests, are listed in
 - Column comments are rendered as `COMMENT ON COLUMN "schema"."table"."column"`.
 - Error messages for unsupported statements name what is not modelled and
   point to `docs/parser.md#unsupported` instead of "milestone" wording.
-- SQL ingestion and planning are near-linear: a 3000-table diff went from
-  17 s to under half a second.
+- SQL ingestion and planning are near-linear: a CLI diff of two
+  3000-table files went from 17 s (review measurement) to 0.6 s locally;
+  the in-process CI check takes about 0.4 s.
 
 ### Fixed
 

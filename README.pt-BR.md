@@ -136,8 +136,10 @@ pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
 ### O script
 
 Cada bloco `BEGIN; ... COMMIT;` é uma transação; execute os blocos em
-ordem. Sem `--online` há um único bloco. Com `--online` (ou uma opção de
-timeout) cada bloco começa com `SET LOCAL lock_timeout` /
+ordem. Sem `--online` normalmente há um único bloco; um valor de enum
+adicionado ganha sua própria primeira transação, porque não pode ser usado
+antes que ela seja confirmada. Com `--online` (ou uma opção de timeout) cada
+bloco começa com `SET LOCAL lock_timeout` /
 `statement_timeout`, e `--online` acrescenta as fases. Comandos que não
 podem rodar em transação (`CREATE INDEX CONCURRENTLY`) vêm depois, numa
 seção não transacional identificada que começa com um `SET` de sessão. Para
@@ -172,8 +174,9 @@ pipes. `--color auto|always|never` controla ANSI (`auto` respeita
 
 `pgdelta apply` planeja exatamente como `diff`, com `--from` sendo o banco a
 migrar (precisa ser uma URL `postgres://`), e então executa os blocos em
-ordem. Um plano com perigos é mostrado e recusado (código 2), a menos que
-`--allow-hazards` seja passado. Cada comando mostra seu tempo
+ordem. Antes, mostra as contagens de comandos e o relatório de perigos; um
+plano com perigos é recusado (código 2), a menos que `--allow-hazards` seja
+passado, então revise-o antes com `pgdelta diff`. Cada comando mostra seu tempo
 (`  ok     12.3 ms  ALTER TABLE ...`). No primeiro erro, o bloco atual sofre
 rollback e o pgdelta sai com código 1; os blocos confirmados antes continuam
 aplicados, então rodar `apply` de novo planeja apenas o que falta.
@@ -217,7 +220,10 @@ cargo test --workspace
 ```
 
 Os testes de integração ao vivo precisam de `PGDELTA_TEST_DATABASE_URL`
-apontando para PostgreSQL 13–18. Sem a variável, eles imprimem o motivo da
+apontando para PostgreSQL 13–18 e de um cliente `pg_dump` pelo menos tão
+novo quanto o servidor (a CI usa o `pg_dump` 18): o oráculo de convergência
+roda `pg_dump --schema-only`. `PGDELTA_TEST_PGDUMP` muda o comando, por
+exemplo `/usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}`. Sem a variável, eles imprimem o motivo da
 ignoração e retornam; a CI roda a matriz `postgres:13` … `postgres:18`.
 
 `cargo test --release -p pgdelta-core --test scaling -- --ignored` roda as

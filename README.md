@@ -131,8 +131,10 @@ pgdelta diff --from examples/basic/old.sql --to examples/basic/new.sql \
 ### The script
 
 Every `BEGIN; ... COMMIT;` block is one transaction; run the blocks in
-order. Without `--online` there is one block. With `--online` (or a
-timeout flag) each block starts with `SET LOCAL lock_timeout` /
+order. Without `--online` there is usually one block; an added enum value
+gets its own first transaction, because it cannot be used before that
+transaction commits. With `--online` (or a timeout flag) each block starts
+with `SET LOCAL lock_timeout` /
 `statement_timeout`, and `--online` adds the phases. Statements that cannot
 run in a transaction (`CREATE INDEX CONCURRENTLY`) follow in a clearly
 marked non-transactional section that starts with a session-level `SET`.
@@ -167,8 +169,9 @@ safely. `--color auto|always|never` controls ANSI colour (`auto` honours
 
 `pgdelta apply` plans exactly like `diff`, with `--from` as the database to
 migrate (it must be a `postgres://` URL), then executes the blocks in order.
-A plan with hazards is printed and refused (exit 2) unless
-`--allow-hazards` is given. Each statement prints its time
+It first prints the statement counts and the hazard report; a plan with
+hazards is refused (exit 2) unless `--allow-hazards` is given, so review it
+with `pgdelta diff` first. Each statement prints its time
 (`  ok     12.3 ms  ALTER TABLE ...`). At the first error the current block
 is rolled back and pgdelta exits 1; blocks committed before it stay applied,
 so running `apply` again plans only what is still missing.
@@ -212,7 +215,10 @@ cargo test --workspace
 ```
 
 The live integration tests need `PGDELTA_TEST_DATABASE_URL` pointing at a
-PostgreSQL 13–18 server. With no URL set they print a skip reason and return;
+PostgreSQL 13–18 server, and a `pg_dump` client at least as new as the
+server (CI uses `pg_dump` 18): the convergence oracle runs `pg_dump
+--schema-only`. Set `PGDELTA_TEST_PGDUMP` to change the command, e.g.
+`/usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}`. With no URL set they print a skip reason and return;
 the CI matrix runs them against `postgres:13` … `postgres:18` service
 containers. Locally, Docker works:
 
