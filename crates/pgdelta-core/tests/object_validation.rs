@@ -455,3 +455,34 @@ fn matview_indexes_follow_drop_rename_and_set_schema() {
     );
     assert_eq!(catalog.indexes.len(), 1);
 }
+
+// Item 10a: filtering keeps comments and grants with their object's schema
+// and drops everything of an excluded schema, extensions included.
+#[test]
+fn schema_filter_follows_object_schemas() {
+    let catalog = valid(
+        "CREATE SCHEMA app; CREATE SCHEMA other;\
+         CREATE EXTENSION pgcrypto WITH SCHEMA other;\
+         CREATE TABLE app.t (id int); CREATE TABLE other.u (id int);\
+         COMMENT ON TABLE app.t IS 'kept'; COMMENT ON TABLE other.u IS 'gone';\
+         COMMENT ON SCHEMA other IS 'gone too';\
+         GRANT SELECT ON app.t TO PUBLIC; GRANT SELECT ON other.u TO PUBLIC;",
+    );
+    let app = catalog.filter_schemas(&["app".to_owned()], &[]);
+    assert_eq!(app.schemas.keys().collect::<Vec<_>>(), ["app"]);
+    assert_eq!(app.tables.len(), 1);
+    assert!(app.extensions.is_empty());
+    assert_eq!(app.comments.values().collect::<Vec<_>>(), ["kept"]);
+    assert_eq!(app.grants.len(), 1);
+
+    // Excluding `other` keeps `app` and the ambient `public`.
+    let no_other = catalog.filter_schemas(&[], &["other".to_owned()]);
+    assert_eq!(
+        no_other.schemas.keys().collect::<Vec<_>>(),
+        ["app", "public"]
+    );
+    assert_eq!(no_other.tables, app.tables);
+    assert_eq!(no_other.comments, app.comments);
+    assert_eq!(no_other.grants, app.grants);
+    assert!(no_other.extensions.is_empty());
+}

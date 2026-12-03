@@ -159,6 +159,27 @@ struct DiffArgs {
     /// Colour in the human summary on stderr.
     #[arg(long, value_enum, default_value = "auto")]
     color: ColorArg,
+    #[command(flatten)]
+    filter: SchemaFilter,
+}
+
+/// `--schema` / `--exclude-schema`, shared by `diff` and `inspect`.
+#[derive(clap::Args)]
+struct SchemaFilter {
+    /// Only consider objects in this schema. May be repeated; without it
+    /// every schema is considered.
+    #[arg(long = "schema", value_name = "NAME")]
+    schemas: Vec<String>,
+    /// Leave out objects in this schema. May be repeated; wins over
+    /// `--schema`.
+    #[arg(long = "exclude-schema", value_name = "NAME")]
+    exclude_schemas: Vec<String>,
+}
+
+impl SchemaFilter {
+    fn apply(&self, catalog: &pgdelta_core::Catalog) -> pgdelta_core::Catalog {
+        catalog.filter_schemas(&self.schemas, &self.exclude_schemas)
+    }
 }
 
 /// Arguments of `pgdelta inspect`.
@@ -171,6 +192,8 @@ struct InspectArgs {
     /// the result instead of parsing it in-process.
     #[arg(long, value_name = "URL")]
     shadow: Option<String>,
+    #[command(flatten)]
+    filter: SchemaFilter,
 }
 
 /// Arguments of `pgdelta lint`.
@@ -212,6 +235,7 @@ fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
         .with_context(|| format!("loading --from ({})", from_spec.describe()))?;
     let to = load_catalog_with_shadow(&to_spec, args.shadow.as_deref())
         .with_context(|| format!("loading --to ({})", to_spec.describe()))?;
+    let (from, to) = (args.filter.apply(&from), args.filter.apply(&to));
 
     let planned = plan_with_options(
         &from,
@@ -269,7 +293,7 @@ fn run_inspect(args: &InspectArgs) -> Result<ExitCode, anyhow::Error> {
         .with_context(|| format!("parsing source {:?}", redact(&args.source)))?;
     let catalog = load_catalog_with_shadow(&spec, args.shadow.as_deref())
         .with_context(|| format!("loading source ({})", spec.describe()))?;
-    let json = catalog.to_json();
+    let json = args.filter.apply(&catalog).to_json();
     write_stdout(
         format!("{}\n", serde_json::to_string_pretty(&json)?).as_bytes(),
         "the catalog",

@@ -166,6 +166,49 @@ impl Catalog {
         Catalog::default()
     }
 
+    /// Keeps only the objects of the selected schemas (`--schema`,
+    /// `--exclude-schema`). An empty `include` selects every schema;
+    /// `exclude` wins over `include`. Both sides of a diff must be filtered
+    /// the same way, so objects outside the selection are neither created
+    /// nor dropped.
+    ///
+    /// Extensions belong to the schema they were installed into (`public`
+    /// when `WITH SCHEMA` is absent, the default `search_path`). Comments
+    /// and grants follow the schema of their object.
+    #[must_use]
+    pub fn filter_schemas(&self, include: &[String], exclude: &[String]) -> Catalog {
+        let keep = |schema: &str| {
+            (include.is_empty() || include.iter().any(|s| s == schema))
+                && !exclude.iter().any(|s| s == schema)
+        };
+        let object_schema = |object: &ObjectRef| -> String {
+            if object.kind == super::objects::ObjectKind::Schema {
+                object.name.clone()
+            } else {
+                object.name.split('.').next().unwrap_or_default().to_owned()
+            }
+        };
+        let mut out = self.clone();
+        out.drop_constraint_index();
+        out.schemas.retain(|name, _| keep(name));
+        out.extensions
+            .retain(|_, e| keep(e.schema.as_deref().unwrap_or(PUBLIC_SCHEMA)));
+        out.tables.retain(|(s, _), _| keep(s));
+        out.indexes.retain(|(s, _), _| keep(s));
+        out.types.retain(|(s, _), _| keep(s));
+        out.sequences.retain(|(s, _), _| keep(s));
+        out.views.retain(|(s, _), _| keep(s));
+        out.routines.retain(|(s, _, _), _| keep(s));
+        out.triggers.retain(|(s, _, _), _| keep(s));
+        out.policies.retain(|(s, _, _), _| keep(s));
+        out.partitions.retain(|(s, _), _| keep(s));
+        out.comments
+            .retain(|object, _| keep(&object_schema(object)));
+        out.grants
+            .retain(|(object, _), _| keep(&object_schema(object)));
+        out
+    }
+
     /// Registers a schema entry if it is not present yet. Used when a
     /// statement references a schema that was never explicitly created.
     pub fn ensure_schema(&mut self, schema: &str) {

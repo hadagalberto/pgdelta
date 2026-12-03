@@ -197,3 +197,66 @@ fn output_file_is_written_even_if_stderr_closes() {
     assert!(script.contains("DROP TABLE \"public\".\"old\""), "{script}");
     assert_eq!(status.code(), Some(0), "a closed stderr is not an error");
 }
+
+// Item 10a: `--schema` / `--exclude-schema` limit both sides of the diff.
+// Two schemas change; only the selected one may appear in the plan.
+#[test]
+fn schema_filter_limits_the_plan() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let from = dir.path().join("from.sql");
+    let to = dir.path().join("to.sql");
+    std::fs::write(
+        &from,
+        "CREATE SCHEMA app; CREATE SCHEMA other;\
+         CREATE TABLE app.users (id int);\
+         CREATE TABLE other.logs (id int);",
+    )
+    .unwrap();
+    std::fs::write(
+        &to,
+        "CREATE SCHEMA app; CREATE SCHEMA other;\
+         CREATE TABLE app.users (id int, email text);\
+         CREATE TABLE other.logs (id int, level text);\
+         CREATE TABLE other.audit (id int);",
+    )
+    .unwrap();
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+
+    let only_app = run(&[
+        "diff", "--color", "never", "--from", &from, "--to", &to, "--schema", "app",
+    ]);
+    assert_eq!(only_app.status.code(), Some(0));
+    let script = text(&only_app.stdout);
+    assert!(
+        script.contains("ALTER TABLE \"app\".\"users\" ADD COLUMN \"email\" text;"),
+        "{script}"
+    );
+    assert!(!script.contains("\"other\""), "{script}");
+
+    let without_app = run(&[
+        "diff",
+        "--color",
+        "never",
+        "--from",
+        &from,
+        "--to",
+        &to,
+        "--exclude-schema",
+        "app",
+    ]);
+    assert_eq!(without_app.status.code(), Some(0));
+    let script = text(&without_app.stdout);
+    assert!(!script.contains("\"app\""), "{script}");
+    assert!(
+        script.contains("CREATE TABLE \"other\".\"audit\""),
+        "{script}"
+    );
+    assert!(
+        script.contains("ALTER TABLE \"other\".\"logs\" ADD COLUMN \"level\" text;"),
+        "{script}"
+    );
+
+    let inspected = run(&["inspect", &to, "--schema", "other"]);
+    let json: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(json["schemas"], serde_json::json!(["other"]));
+}
