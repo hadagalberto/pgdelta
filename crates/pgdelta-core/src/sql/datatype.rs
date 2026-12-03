@@ -63,13 +63,15 @@ pub(crate) fn render_type_for_expr(data_type: &DataType) -> Result<String> {
 /// Canonical string for a parsed type.
 pub(crate) fn canonical_type(data_type: &DataType) -> Result<String> {
     let out = match data_type {
-        // Integers and aliases: PostgreSQL docs Chapter 8; format_type
+        // Integers and aliases: PostgreSQL docs Chapter 8, Table 8.1
+        // ("Data Types"). sqlparser models the `int2`/`int4`/`int8` and
+        // `float4`/`float8` aliases as distinct variants; format_type
         // reports the canonical spelling on the right.
-        DataType::SmallInt(_) => "smallint".to_owned(),
-        DataType::Int(_) | DataType::Integer(_) => "integer".to_owned(),
-        DataType::BigInt(_) => "bigint".to_owned(),
+        DataType::SmallInt(_) | DataType::Int2(_) => "smallint".to_owned(),
+        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) => "integer".to_owned(),
+        DataType::BigInt(_) | DataType::Int8(_) => "bigint".to_owned(),
         DataType::Boolean | DataType::Bool => "boolean".to_owned(),
-        DataType::Real => "real".to_owned(),
+        DataType::Real | DataType::Float4 => "real".to_owned(),
         // PG float(n): 1-24 → real, 25-53 → double precision.
         DataType::Float(info) => match info {
             ExactNumberInfo::Precision(n) if *n <= 24 => "real".to_owned(),
@@ -81,7 +83,9 @@ pub(crate) fn canonical_type(data_type: &DataType) -> Result<String> {
                 ));
             }
         },
-        DataType::Double(_) | DataType::DoublePrecision => "double precision".to_owned(),
+        DataType::Double(_) | DataType::DoublePrecision | DataType::Float8 => {
+            "double precision".to_owned()
+        }
         DataType::Numeric(info) | DataType::Decimal(info) => numeric_string(info),
         DataType::Text => "text".to_owned(),
         // `String` (SQL-standard CHARACTER?) is PG-unrecognized; reject.
@@ -107,28 +111,54 @@ pub(crate) fn canonical_type(data_type: &DataType) -> Result<String> {
         // first-class built-in column types with these catalog spellings.
         DataType::JSON => "json".to_owned(),
         DataType::JSONB => "jsonb".to_owned(),
+        // Table 8.1: `uuid` is a 128-bit identifier; `tsvector`/`tsquery`
+        // are the full-text search types. format_type spells them exactly
+        // like this.
+        DataType::Uuid => "uuid".to_owned(),
+        DataType::TsVector => "tsvector".to_owned(),
+        DataType::TsQuery => "tsquery".to_owned(),
         DataType::Bit(len) => match len {
             Some(n) => format!("bit({n})"),
             None => "bit(1)".to_owned(),
         },
-        DataType::BitVarying(len) => match len {
+        DataType::BitVarying(len) | DataType::VarBit(len) => match len {
             Some(n) => format!("bit varying({n})"),
             None => "bit varying".to_owned(),
         },
-        DataType::Interval { .. } => "interval".to_owned(),
+        // `interval [fields] [(p)]`: format_type renders the field mask
+        // (`interval day to second`) and subsecond precision exactly like
+        // the declaration (PostgreSQL docs, date/time types, table 8.10).
+        DataType::Interval { fields, precision } => interval_string(*fields, *precision),
         // Pseudo-types used by routine signatures (CREATE FUNCTION docs,
         // `rettype`/`argtype`): a trigger function must return `trigger`.
         DataType::Trigger => "trigger".to_owned(),
         DataType::Regclass => "regclass".to_owned(),
+        DataType::GeometricType(kind) => kind.to_string(),
         DataType::Array(elem) => array_string(elem)?,
-        DataType::Custom(name, _) => custom_canonical(name)?,
-        other => {
-            return Err(Error::Serialization(format!(
-                "unsupported data type {other:?}"
-            )));
-        }
+        DataType::Custom(name, modifiers) => custom_canonical(name, modifiers)?,
+        // Anything else sqlparser can represent but pgdelta has no special
+        // canonical spelling for falls back to the parser's own rendering.
+        // Built-in type keywords are case-insensitive, so lowercasing keeps
+        // the model stable across spellings; quoted identifiers do not
+        // appear in these variants.
+        other => other.to_string().to_ascii_lowercase(),
     };
     Ok(out)
+}
+
+fn interval_string(
+    fields: Option<sqlparser::ast::IntervalFields>,
+    precision: Option<u64>,
+) -> String {
+    let mut out = String::from("interval");
+    if let Some(fields) = fields {
+        out.push(' ');
+        out.push_str(&fields.to_string().to_ascii_lowercase());
+    }
+    if let Some(precision) = precision {
+        out.push_str(&format!("({precision})"));
+    }
+    out
 }
 
 fn numeric_string(info: &ExactNumberInfo) -> String {
@@ -177,7 +207,7 @@ fn tz_string(base: &str, precision: Option<u64>, tz: TimezoneInfo) -> String {
 /// Canonical form for names sqlparser passes through as `Custom`: apply
 /// the PostgreSQL alias map for well-known catalog names, fold unquoted
 /// parts, and keep qualification as written.
-fn custom_canonical(name: &ObjectName) -> Result<String> {
+fn custom_canonical(name: &ObjectName, modifiers: &[String]) -> Result<String> {
     let mut rendered: Vec<String> = Vec::with_capacity(name.0.len());
     for part in &name.0 {
         match part {
@@ -196,12 +226,19 @@ fn custom_canonical(name: &ObjectName) -> Result<String> {
         }
     }
     let joined = rendered.join(".");
-    if rendered.len() == 1
-        && let Some(al) = alias(&joined)
-    {
-        return Ok(al);
+    let base = if rendered.len() == 1 {
+        alias(&joined).unwrap_or(joined)
+    } else {
+        joined
+    };
+    if modifiers.is_empty() {
+        return Ok(base);
     }
-    Ok(joined)
+    let rendered_modifiers: Vec<String> = modifiers
+        .iter()
+        .map(|modifier| modifier.trim().to_ascii_lowercase())
+        .collect();
+    Ok(format!("{base}({})", rendered_modifiers.join(",")))
 }
 
 /// PostgreSQL type aliases that canonicalise to the catalog name
@@ -240,5 +277,55 @@ pub(crate) fn serial_base_type(canonical: &str) -> Option<&'static str> {
         "bigserial" | "serial8" => Some("bigint"),
         "smallserial" | "serial2" => Some("smallint"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::normalize_type_text;
+
+    /// Every expected spelling is the canonical name from the PostgreSQL
+    /// documentation, Table 8.1 "Data Types" (chapter 8), *not* a value
+    /// produced by this library. `format_type` reports exactly these names
+    /// (PostgreSQL docs, `format_type`), which is the shape live
+    /// introspection reads back.
+    #[test]
+    fn postgres_type_aliases_normalise() {
+        let cases: &[(&str, &str)] = &[
+            ("int2", "smallint"),
+            ("int4", "integer"),
+            ("int", "integer"),
+            ("integer", "integer"),
+            ("int8", "bigint"),
+            ("smallint", "smallint"),
+            ("bigint", "bigint"),
+            ("float4", "real"),
+            ("real", "real"),
+            ("float8", "double precision"),
+            ("double precision", "double precision"),
+            ("bool", "boolean"),
+            ("boolean", "boolean"),
+            ("uuid", "uuid"),
+            ("tsvector", "tsvector"),
+            ("tsquery", "tsquery"),
+            ("varbit(5)", "bit varying(5)"),
+            ("varbit", "bit varying"),
+            ("bit varying", "bit varying"),
+            ("bit varying(5)", "bit varying(5)"),
+            ("int[]", "integer[]"),
+            ("int4[]", "integer[]"),
+            ("uuid[]", "uuid[]"),
+            ("timestamptz(3)", "timestamp(3) with time zone"),
+            ("timestamp(3) with time zone", "timestamp(3) with time zone"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_type_text(input).unwrap(),
+                *expected,
+                "type {input:?} must canonicalise to {expected:?}"
+            );
+        }
     }
 }

@@ -15,15 +15,29 @@ use insta::assert_snapshot;
 fn every_case_snapshots_and_converges() {
     let cases = common::load_cases();
     assert!(
-        cases.len() >= 77,
+        cases.len() >= 85,
         "the case corpus must stay complete (found {})",
         cases.len()
     );
     for case in &cases {
         let script = common::run_case(case);
-        // One snapshot per case, named after the directory. Using the
-        // case name (not a line number) keeps review diffs readable.
-        assert_snapshot!(case.name.as_str(), script);
+        // Cases that ship `expected.sql` are compared verbatim: the expected
+        // migration is hand-written from the PostgreSQL documentation, not
+        // accepted from the library (see the milestone rules). The remaining
+        // cases keep the historical insta snapshots.
+        let expected = common::cases_root().join(&case.name).join("expected.sql");
+        if expected.is_file() {
+            let expected = std::fs::read_to_string(&expected).expect("reading expected.sql");
+            assert_eq!(
+                script, expected,
+                "{}: rendered migration differs from the hand-written expected.sql",
+                case.name
+            );
+        } else {
+            // One snapshot per case, named after the directory. Using the
+            // case name (not a line number) keeps review diffs readable.
+            assert_snapshot!(case.name.as_str(), script);
+        }
     }
 }
 

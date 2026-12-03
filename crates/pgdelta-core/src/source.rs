@@ -32,6 +32,40 @@ pub enum SourceSpec {
     SqlDir(PathBuf),
 }
 
+/// Replaces the password in a connection URL's userinfo with `***`.
+///
+/// Errors, JSON documents and plan headers routinely include the source
+/// description; echoing a credential there would leak it into terminals and
+/// CI logs. Everything except the password is preserved, including a
+/// percent-encoded password, a missing password and URLs without userinfo.
+///
+/// ```
+/// use pgdelta_core::source::redact;
+/// assert_eq!(
+///     redact("postgres://bob:S3cretPW@db.example/app"),
+///     "postgres://bob:***@db.example/app"
+/// );
+/// assert_eq!(
+///     redact("postgres://bob@db.example/app"),
+///     "postgres://bob@db.example/app"
+/// );
+/// ```
+#[must_use]
+pub fn redact(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    let Some((user, _password)) = userinfo.split_once(':') else {
+        return url.to_owned();
+    };
+    format!("{scheme}://{user}:***@{host}{tail}")
+}
+
 impl SourceSpec {
     /// Parses a `--from`/`--to` argument.
     ///
