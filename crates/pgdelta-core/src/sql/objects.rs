@@ -2136,15 +2136,23 @@ fn parse_comment_object(
         };
         let mut parts = parts;
         truncate_parts(&mut parts);
-        if parts.len() != 2 {
+        // `[schema.]relation.column` (COMMENT synopsis). The model always
+        // stores the schema, so `t.c` and `public.t.c` are the same column
+        // and the rendered COMMENT never depends on `search_path`.
+        if !(2..=3).contains(&parts.len()) {
             return Err(Error::invalid(
                 source,
                 index,
-                "a column reference needs relation.column",
+                "a column reference needs [schema.]relation.column",
                 text,
             ));
         }
-        return Ok(ObjectRef::new(ObjectKind::Column, parts.join(".")));
+        let column = parts.pop().unwrap_or_default();
+        let (schema, relation) = resolve_name(&parts);
+        return Ok(ObjectRef::new(
+            ObjectKind::Column,
+            format!("{schema}.{relation}.{column}"),
+        ));
     }
     if cursor.eat_word("CONSTRAINT") {
         let constraint = cursor

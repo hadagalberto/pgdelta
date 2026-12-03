@@ -717,22 +717,11 @@ fn replace_ident(text: &str, old: &str, new: &str) -> String {
 }
 
 fn rename_object_ref(catalog: &mut Catalog, kind: ObjectKind, schema: &str, old: &str, new: &str) {
-    let old_name = format!(
-        "{}.{}",
-        quote_ident(schema),
-        old.split('.')
-            .map(quote_ident)
-            .collect::<Vec<_>>()
-            .join(".")
-    );
-    let new_name = format!(
-        "{}.{}",
-        quote_ident(schema),
-        new.split('.')
-            .map(quote_ident)
-            .collect::<Vec<_>>()
-            .join(".")
-    );
+    // Object references hold unquoted, schema-qualified names
+    // (`public.users`, `public.users.email`), like the SQL parser and
+    // introspection produce them.
+    let old_name = format!("{schema}.{old}");
+    let new_name = format!("{schema}.{new}");
     let keys: Vec<_> = catalog
         .comments
         .keys()
@@ -750,22 +739,11 @@ fn rename_object_ref(catalog: &mut Catalog, kind: ObjectKind, schema: &str, old:
 }
 
 fn rename_grants(catalog: &mut Catalog, kind: ObjectKind, schema: &str, old: &str, new: &str) {
-    let old_name = format!(
-        "{}.{}",
-        quote_ident(schema),
-        old.split('.')
-            .map(quote_ident)
-            .collect::<Vec<_>>()
-            .join(".")
-    );
-    let new_name = format!(
-        "{}.{}",
-        quote_ident(schema),
-        new.split('.')
-            .map(quote_ident)
-            .collect::<Vec<_>>()
-            .join(".")
-    );
+    // Object references hold unquoted, schema-qualified names
+    // (`public.users`, `public.users.email`), like the SQL parser and
+    // introspection produce them.
+    let old_name = format!("{schema}.{old}");
+    let new_name = format!("{schema}.{new}");
     let keys: Vec<_> = catalog
         .grants
         .keys()

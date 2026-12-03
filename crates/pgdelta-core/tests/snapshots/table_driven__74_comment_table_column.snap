@@ -11,7 +11,7 @@ expression: script
 
 BEGIN;
 
-COMMENT ON COLUMN "customers"."email" IS 'Contact address';
+COMMENT ON COLUMN "public"."customers"."email" IS 'Contact address';
 
 COMMENT ON TABLE "public"."customers" IS 'Customer master data';
 

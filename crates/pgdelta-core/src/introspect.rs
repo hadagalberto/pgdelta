@@ -1736,7 +1736,7 @@ async fn introspect_comments(client: &Client, catalog: &mut Catalog) -> Result<(
             // have no ObjectRef in the model.
             None
         };
-        if let Some(mut object) = object {
+        if let Some(object) = object {
             if object.name.starts_with("pg_catalog.")
                 || object.name.starts_with("information_schema.")
                 || matches!(object.kind, ObjectKind::Function | ObjectKind::Procedure)
@@ -1749,16 +1749,8 @@ async fn introspect_comments(client: &Client, catalog: &mut Catalog) -> Result<(
             {
                 continue;
             }
-            // A declarative source that did not qualify a public object
-            // stores the bare name; `public.` is ambient in every database.
-            let bare = if object.kind == ObjectKind::Column {
-                object.name.strip_prefix("public.").map(str::to_owned)
-            } else {
-                None
-            };
-            if let Some(bare) = bare {
-                object.name = bare;
-            }
+            // Column references are always schema-qualified in the model
+            // (the SQL parser resolves `t.c` to `public.t.c`).
             catalog.comments.insert(object, description);
         }
     }
