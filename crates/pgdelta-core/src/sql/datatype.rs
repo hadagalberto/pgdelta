@@ -72,21 +72,34 @@ pub(crate) fn canonical_type(data_type: &DataType) -> Result<String> {
         DataType::BigInt(_) | DataType::Int8(_) => "bigint".to_owned(),
         DataType::Boolean | DataType::Bool => "boolean".to_owned(),
         DataType::Real | DataType::Float4 => "real".to_owned(),
-        // PG float(n): 1-24 → real, 25-53 → double precision.
+        // PostgreSQL docs 8.1.3: "PostgreSQL accepts float(1) to float(24)
+        // as selecting the real type, while float(25) to float(53) select
+        // double precision. Values of p outside the allowed range draw an
+        // error. float with no precision specified is taken to mean double
+        // precision."
         DataType::Float(info) => match info {
-            ExactNumberInfo::Precision(n) if *n <= 24 => "real".to_owned(),
-            ExactNumberInfo::Precision(_) => "double precision".to_owned(),
-            _ => {
+            ExactNumberInfo::None => "double precision".to_owned(),
+            ExactNumberInfo::Precision(1..=24) => "real".to_owned(),
+            ExactNumberInfo::Precision(25..=53) => "double precision".to_owned(),
+            ExactNumberInfo::Precision(n) => {
+                return Err(Error::Serialization(format!(
+                    "float({n}) is out of range: PostgreSQL accepts float(1) to float(53)"
+                )));
+            }
+            ExactNumberInfo::PrecisionAndScale(..) => {
                 return Err(Error::Serialization(
-                    "bare FLOAT is deprecated and ambiguous; use real or double precision"
-                        .to_owned(),
+                    "float takes a single precision, not a scale".to_owned(),
                 ));
             }
         },
         DataType::Double(_) | DataType::DoublePrecision | DataType::Float8 => {
             "double precision".to_owned()
         }
-        DataType::Numeric(info) | DataType::Decimal(info) => numeric_string(info),
+        // PostgreSQL docs 8.1.2: "The types decimal and numeric are
+        // equivalent"; the grammar also accepts the abbreviation `dec`.
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            numeric_string(info)
+        }
         DataType::Text => "text".to_owned(),
         // `String` (SQL-standard CHARACTER?) is PG-unrecognized; reject.
         DataType::String(_) => {
@@ -195,6 +208,12 @@ fn array_string(elem: &ArrayElemTypeDef) -> Result<String> {
             ));
         }
     };
+    // PostgreSQL docs 8.15.1: the declared size and number of dimensions
+    // are "simply documentation"; every array of an element type is the
+    // same type, and `format_type` reports it with a single `[]`.
+    if inner.ends_with("[]") {
+        return Ok(inner);
+    }
     Ok(format!("{inner}[]"))
 }
 
@@ -233,7 +252,25 @@ fn custom_canonical(name: &ObjectName, modifiers: &[String]) -> Result<String> {
     if rendered.len() == 2 && matches!(rendered[0].as_str(), "public" | "pg_catalog") {
         rendered.remove(0);
     }
+    // PostgreSQL docs 8.3, "Special Character Types": the quoted type
+    // `"char"` is a one-byte type distinct from `char` (= character(1)).
+    // `format_type` prints it with its quotes, and the quotes must survive
+    // into generated DDL.
+    let quoted_char = rendered.len() == 1
+        && rendered[0] == "char"
+        && name.0.last().is_some_and(
+            |part| matches!(part, ObjectNamePart::Identifier(i) if i.quote_style.is_some()),
+        );
+    if quoted_char && modifiers.is_empty() {
+        return Ok("\"char\"".to_owned());
+    }
     let joined = rendered.join(".");
+    // `bpchar(n)` is `character(n)`, but a bare `bpchar` is blank-padded
+    // character data of unlimited length (docs 8.3, table 8.4), not
+    // `character(1)`; `format_type` prints it as `bpchar`.
+    if joined == "bpchar" && !modifiers.is_empty() {
+        return Ok(format!("character({})", modifiers.join(",").trim()));
+    }
     let base = if rendered.len() == 1 {
         alias(&joined).unwrap_or(joined)
     } else {
@@ -268,7 +305,6 @@ fn alias(name: &str) -> Option<String> {
         "varbit" => Some("bit varying".to_owned()),
         "timestamptz" => Some("timestamp with time zone".to_owned()),
         "timetz" => Some("time with time zone".to_owned()),
-        "bpchar" => Some("character".to_owned()),
         _ => None,
     }
 }
