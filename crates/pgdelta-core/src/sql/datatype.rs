@@ -199,7 +199,7 @@ fn array_string(elem: &ArrayElemTypeDef) -> Result<String> {
 }
 
 fn tz_string(base: &str, precision: Option<u64>, tz: TimezoneInfo) -> String {
-    let p = precision.map_or_default(|p| format!("({p})"));
+    let p = precision.map_or_else(Default::default, |p| format!("({p})"));
     let tz = match tz {
         TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => " with time zone",
         TimezoneInfo::WithoutTimeZone | TimezoneInfo::None => " without time zone",

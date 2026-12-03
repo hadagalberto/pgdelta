@@ -190,7 +190,10 @@ fn output_file_is_written_even_if_stderr_closes() {
     let status = child.wait().expect("waiting for pgdelta");
 
     let script = std::fs::read_to_string(&out).expect("out.sql must exist");
-    assert!(script.contains("CREATE TABLE \"public\".\"fresh\""), "{script}");
+    assert!(
+        script.contains("CREATE TABLE \"public\".\"fresh\""),
+        "{script}"
+    );
     assert!(script.contains("DROP TABLE \"public\".\"old\""), "{script}");
     assert_eq!(status.code(), Some(0), "a closed stderr is not an error");
 }

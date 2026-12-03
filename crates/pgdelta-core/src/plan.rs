@@ -744,7 +744,9 @@ fn plan_impl(
                 let schema = extension
                     .schema
                     .as_deref()
-                    .map_or_default(|s| format!(" WITH SCHEMA {}", quote_ident(s)));
+                    .map_or_else(Default::default, |s| {
+                        format!(" WITH SCHEMA {}", quote_ident(s))
+                    });
                 nodes.push(node(
                     rank::CREATE_EXTENSION,
                     format!("create-extension:{}", extension.name),

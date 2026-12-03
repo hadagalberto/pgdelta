@@ -908,7 +908,9 @@ pub(crate) fn parse_create_routine(
         } else if cursor.eat_word("ROWS") {
             rows = eat_i64(cursor).map(|v| v.max(0) as u64);
         } else if cursor.eat_word("SET") {
-            let name = cursor.parse_object_name().map_or_default(|p| p.join("."));
+            let name = cursor
+                .parse_object_name()
+                .map_or_else(Default::default, |p| p.join("."));
             cursor.eat_word("TO");
             cursor.eat_equals();
             let value = cursor.capture_until_words(ROUTINE_BOUNDARIES);
@@ -1365,7 +1367,9 @@ pub(crate) fn parse_alter_routine(
                 &schema,
             )));
         } else if cursor.eat_word("SET") {
-            let name = cursor.parse_object_name().map_or_default(|p| p.join("."));
+            let name = cursor
+                .parse_object_name()
+                .map_or_else(Default::default, |p| p.join("."));
             cursor.eat_word("TO");
             cursor.eat_equals();
             let value = cursor.capture_until_words(&[]);
@@ -1374,7 +1378,9 @@ pub(crate) fn parse_alter_routine(
             if cursor.eat_word("ALL") {
                 actions.push(RoutineAction::ResetOption(String::new()));
             } else {
-                let name = cursor.parse_object_name().map_or_default(|p| p.join("."));
+                let name = cursor
+                    .parse_object_name()
+                    .map_or_else(Default::default, |p| p.join("."));
                 actions.push(RoutineAction::ResetOption(name));
             }
         } else if cursor.eat_words2("OWNER", "TO") {
