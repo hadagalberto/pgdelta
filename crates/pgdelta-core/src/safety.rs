@@ -306,6 +306,47 @@ pub fn analyze_statements(inputs: &[StatementInput<'_>]) -> Vec<Vec<Hazard>> {
     results
 }
 
+/// Built-in functions that are VOLATILE in `pg_proc` (PostgreSQL docs:
+/// "Mathematical Functions" for `random`, "Current Date/Time" for
+/// `clock_timestamp`/`timeofday`, "UUID Functions" and uuid-ossp for the
+/// UUID generators, "Sequence Manipulation Functions" for `nextval`).
+/// `now()` and `current_timestamp` are STABLE and do not rewrite.
+const VOLATILE_BUILTINS: &[&str] = &[
+    "random",
+    "clock_timestamp",
+    "timeofday",
+    "gen_random_uuid",
+    "uuid_generate_v1",
+    "uuid_generate_v4",
+    "uuidv7",
+    "nextval",
+];
+
+/// Whether the normalised expression text calls `name(...)`, quoted or not.
+fn calls_function(expr: &str, name: &str) -> bool {
+    for pattern in [format!("\"{name}\"("), format!("{name}(")] {
+        for (at, _) in expr.match_indices(&pattern) {
+            let before = expr[..at].chars().next_back();
+            if !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// ALTER TABLE, Notes: "Adding a column with a volatile DEFAULT ... will
+/// require the entire table and its indexes to be rewritten"; only a
+/// non-volatile default is evaluated once and stored in the catalog.
+fn volatile_default_hazard(function: &str) -> Hazard {
+    locking(
+        "volatile-default-rewrite",
+        format!(
+            "ADD COLUMN with a volatile DEFAULT ({function}()) rewrites the whole table and its indexes under ACCESS EXCLUSIVE; only a non-volatile default avoids the rewrite (PostgreSQL ALTER TABLE, Notes). Add the column without the default, set the default, then backfill in batches."
+        ),
+    )
+}
+
 fn starts_with_word(normalized: &str, word: &str) -> bool {
     normalized == word
         || normalized
@@ -349,6 +390,26 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
     }
 
     // Locking statements.
+    if let Some(at) = n.find(" add column ") {
+        let column = &n[at..];
+        let default = column
+            .find(" default ")
+            .map(|d| &column[d + " default ".len()..]);
+        if column.contains(" not null") && default.is_none() && !column.contains(" generated ") {
+            out.push(destructive(
+                "add-not-null-without-default",
+                "ADD COLUMN ... NOT NULL without a DEFAULT fails on a table that has rows, because every existing row would get NULL (PostgreSQL ALTER TABLE, ADD COLUMN). Add a DEFAULT, or add the column nullable, backfill it, then set NOT NULL (--online does that last step without a long lock).",
+            ));
+        }
+        if let Some(function) = default.and_then(|expr| {
+            VOLATILE_BUILTINS
+                .iter()
+                .find(|name| calls_function(expr, name))
+        }) {
+            out.push(volatile_default_hazard(function));
+        }
+    }
+
     if n.contains(" alter column ") && n.contains(" type ") {
         out.push(locking(
             "type-rewrite",
@@ -544,6 +605,39 @@ pub(crate) fn analyze_plan(plan: &mut Plan, from: &Catalog, to: &Catalog) {
         for statement in &mut section.statements {
             statement.hazards.clone_from(&analysed[cursor]);
             cursor += 1;
+        }
+    }
+
+    // A user-defined function is VOLATILE unless declared otherwise
+    // (CREATE FUNCTION docs), so a default calling one rewrites the table
+    // like the built-ins above. The volatility is only in the catalog.
+    let volatile_routines: BTreeSet<&str> = to
+        .routines
+        .values()
+        .filter(|routine| routine.volatility == crate::model::Volatility::Volatile)
+        .map(|routine| routine.name.as_str())
+        .collect();
+    for statement in plan.statements_mut() {
+        let n = normalize(&statement.sql);
+        let Some(at) = n.find(" add column ") else {
+            continue;
+        };
+        let Some(default_at) = n[at..].find(" default ") else {
+            continue;
+        };
+        let expr = &n[at + default_at + " default ".len()..];
+        if statement
+            .hazards
+            .iter()
+            .any(|h| h.code == "volatile-default-rewrite")
+        {
+            continue;
+        }
+        if let Some(function) = volatile_routines
+            .iter()
+            .find(|name| calls_function(expr, &name.to_ascii_lowercase()))
+        {
+            statement.hazards.push(volatile_default_hazard(function));
         }
     }
 
@@ -750,7 +844,7 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
                 add.hazards.clear();
                 main.push(add);
                 let column = not_null_check_column(&n);
-                let qual = token_after(&n, "alter table ").unwrap_or_default();
+                let qual = original_qual(&statement.sql, &n);
                 validates.push(validate_statement(
                     &format!(
                         "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
@@ -770,13 +864,65 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
                 main.push(add);
                 let constraint =
                     token_after(&n, " add constraint ").map_or_else(String::new, |c| bare_name(&c));
-                let qual = token_after(&n, "alter table ").unwrap_or_default();
+                let qual = original_qual(&statement.sql, &n);
                 validates.push(validate_statement(
                     &format!(
                         "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
                         quote_ident(&constraint)
                     ),
                     &format!("{}.{}", table.clone().unwrap_or_default(), constraint),
+                ));
+                continue;
+            }
+            // ADD COLUMN ... NOT NULL without a default fails on a table
+            // with rows (item 6). Online: add it nullable, then make it NOT
+            // NULL through a validated check once the caller backfilled it.
+            if let Some(at) = n.find(" add column ")
+                && n[at..].contains(" not null")
+                && !n[at..].contains(" default ")
+                && !n[at..].contains(" generated ")
+                && let (Some(table), Some(column)) = (
+                    table.clone(),
+                    token_after(&n, " add column ").map(|c| bare_name(&c)),
+                )
+            {
+                let qual = original_qual(&statement.sql, &n);
+                let mut add = statement.clone();
+                add.sql = without_first_not_null(&statement.sql);
+                add.hazards.clear();
+                main.push(add);
+                let check = unique_check_name(from, to, &used_names, &table, &column);
+                used_names.insert(check.clone());
+                let object = format!("{table}.{check}");
+                main.push(validate_statement(
+                    &format!(
+                        "ALTER TABLE {qual} ADD CONSTRAINT {} CHECK ({} IS NOT NULL) NOT VALID;",
+                        quote_ident(&check),
+                        quote_ident(&column)
+                    ),
+                    &object,
+                ));
+                validates.push(validate_statement(
+                    &format!(
+                        "-- Backfill {qual}.{} before this block: VALIDATE fails while any row is NULL.\nALTER TABLE {qual} VALIDATE CONSTRAINT {};",
+                        quote_ident(&column),
+                        quote_ident(&check)
+                    ),
+                    &object,
+                ));
+                finish.push(validate_statement(
+                    &format!(
+                        "ALTER TABLE {qual} ALTER COLUMN {} SET NOT NULL;",
+                        quote_ident(&column)
+                    ),
+                    &format!("{table}.{column}"),
+                ));
+                finish.push(validate_statement(
+                    &format!(
+                        "ALTER TABLE {qual} DROP CONSTRAINT {};",
+                        quote_ident(&check)
+                    ),
+                    &object,
                 ));
                 continue;
             }
@@ -788,7 +934,7 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
                         // SET NOT NULL must wait until that check is valid.
                         finish.push(statement.clone());
                     } else {
-                        let qual = token_after(&n, "alter table ").unwrap_or_default();
+                        let qual = original_qual(&statement.sql, &n);
                         let check = unique_check_name(from, to, &used_names, &table, &column);
                         used_names.insert(check.clone());
                         let check_sql = format!(
@@ -848,6 +994,28 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
     push(true, finish);
     push(false, non_transactional);
     plan.sections = sections;
+}
+
+/// The table name after `ALTER TABLE `, with its original case. Planner
+/// statements are single-spaced and have nothing before the name, so the
+/// lower-cased normalised name has the same length as the original.
+fn original_qual(sql: &str, normalized: &str) -> String {
+    let lowered = token_after(normalized, "alter table ").unwrap_or_default();
+    sql.get("ALTER TABLE ".len().."ALTER TABLE ".len() + lowered.len())
+        .filter(|original| original.to_ascii_lowercase() == lowered)
+        .map_or(lowered, str::to_owned)
+}
+
+/// Drops the first ` NOT NULL` after `ADD COLUMN` from a planner statement.
+fn without_first_not_null(sql: &str) -> String {
+    let start = sql.find(" ADD COLUMN ").unwrap_or(0);
+    match sql[start..].find(" NOT NULL") {
+        Some(at) => {
+            let at = start + at;
+            format!("{}{}", &sql[..at], &sql[at + " NOT NULL".len()..])
+        }
+        None => sql.to_owned(),
+    }
 }
 
 fn validate_statement(sql: &str, object: &str) -> PlanStatement {
@@ -1146,6 +1314,62 @@ mod tests {
         ];
         let inputs: Vec<_> = autocommit.iter().map(|s| StatementInput::sql(s)).collect();
         assert!(analyze_statements(&inputs).iter().all(Vec::is_empty));
+    }
+
+    // ALTER TABLE docs, ADD COLUMN and Notes: a NOT NULL column without a
+    // default cannot be added to a table with rows; a volatile default
+    // rewrites the table, a stable one (now()) is stored in the catalog.
+    #[test]
+    fn add_not_null_without_default_is_hazard() {
+        let hazards = h("ALTER TABLE \"public\".\"t\" ADD COLUMN \"d\" integer NOT NULL;");
+        assert!(
+            hazards
+                .iter()
+                .any(|h| h.code == "add-not-null-without-default"
+                    && h.category == HazardCategory::Destructive),
+            "{hazards:?}"
+        );
+        for safe in [
+            "ALTER TABLE t ADD COLUMN d integer NOT NULL DEFAULT 0;",
+            "ALTER TABLE t ADD COLUMN d integer;",
+            "ALTER TABLE t ADD COLUMN d bigint NOT NULL GENERATED ALWAYS AS IDENTITY;",
+        ] {
+            assert!(
+                !h(safe)
+                    .iter()
+                    .any(|h| h.code == "add-not-null-without-default"),
+                "{safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_column_volatile_default_is_rewrite_hazard() {
+        for sql in [
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"b\" double precision DEFAULT \"random\"();",
+            "ALTER TABLE t ADD COLUMN c timestamptz DEFAULT clock_timestamp();",
+            "ALTER TABLE t ADD COLUMN u uuid DEFAULT gen_random_uuid();",
+            "ALTER TABLE t ADD COLUMN s integer DEFAULT nextval('t_s_seq');",
+        ] {
+            assert!(
+                h(sql).iter().any(|h| h.code == "volatile-default-rewrite"
+                    && h.category == HazardCategory::Locking),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_column_stable_default_is_safe() {
+        for sql in [
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"e\" timestamp with time zone DEFAULT \"now\"();",
+            "ALTER TABLE t ADD COLUMN e timestamptz DEFAULT now();",
+            "ALTER TABLE t ADD COLUMN f integer DEFAULT 0;",
+            // A column named like a function is not a call.
+            "ALTER TABLE t ADD COLUMN g integer DEFAULT my_random(1);",
+        ] {
+            assert!(h(sql).is_empty(), "{sql}: {:?}", h(sql));
+        }
     }
 
     #[test]

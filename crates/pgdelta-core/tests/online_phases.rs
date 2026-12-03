@@ -169,3 +169,43 @@ fn timeout_values_are_validated() {
         assert!(pgdelta_core::plan::parse_timeout(bad).is_err(), "{bad}");
     }
 }
+
+/// Item 6: `ADD COLUMN ... NOT NULL` without a default fails on a table
+/// with rows (ALTER TABLE, ADD COLUMN). Online, the column is added
+/// nullable, a NOT VALID `IS NOT NULL` check is validated in its own
+/// transaction after a backfill note, and SET NOT NULL follows. Quoted
+/// mixed-case names keep their case.
+#[test]
+fn online_add_not_null_column_is_phased() {
+    let plan = online_plan(
+        "CREATE TABLE \"Users\" (a int);",
+        "CREATE TABLE \"Users\" (a int, d int NOT NULL);",
+        &PlanOptions {
+            online: true,
+            ..PlanOptions::default()
+        },
+    );
+    let script = render_sql(&plan);
+    let add = script
+        .find("ALTER TABLE \"public\".\"Users\" ADD COLUMN \"d\" integer;")
+        .unwrap_or_else(|| panic!("nullable ADD COLUMN missing\n{script}"));
+    let backfill = script
+        .find("-- Backfill \"public\".\"Users\".\"d\" before this block")
+        .unwrap_or_else(|| panic!("backfill note missing\n{script}"));
+    let set_not_null = script
+        .find("ALTER TABLE \"public\".\"Users\" ALTER COLUMN \"d\" SET NOT NULL;")
+        .unwrap_or_else(|| panic!("SET NOT NULL missing\n{script}"));
+    assert!(add < backfill && backfill < set_not_null, "{script}");
+    assert!(
+        script[add..backfill].contains("COMMIT;")
+            && script[backfill..set_not_null].contains("COMMIT;"),
+        "each step must be its own transaction\n{script}"
+    );
+    assert!(
+        plan.statements().iter().all(|s| s
+            .hazards
+            .iter()
+            .all(|h| h.code != "add-not-null-without-default")),
+        "the online plan no longer adds a NOT NULL column directly"
+    );
+}

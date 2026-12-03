@@ -72,3 +72,28 @@ fn domain_check_change_is_a_hazard() {
         ["drop-constraint"]
     );
 }
+
+/// CREATE FUNCTION docs: VOLATILE is the default. ALTER TABLE Notes: a
+/// volatile DEFAULT on ADD COLUMN rewrites the table. So a default calling
+/// a user function without IMMUTABLE/STABLE is a rewrite hazard, and one
+/// calling an IMMUTABLE function is not.
+#[test]
+fn user_volatile_function_default_is_a_rewrite_hazard() {
+    let functions = "CREATE FUNCTION pick() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+        CREATE FUNCTION fixed() RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;";
+    let from = format!("{functions} CREATE TABLE t (a int);");
+    let volatile = format!("{functions} CREATE TABLE t (a int, b int DEFAULT pick());");
+    let immutable = format!("{functions} CREATE TABLE t (a int, b int DEFAULT fixed());");
+    let codes = |to: &str| -> Vec<&'static str> {
+        let from = pgdelta_core::catalog_from_sql(&from, "from.sql").unwrap();
+        let to = pgdelta_core::catalog_from_sql(to, "to.sql").unwrap();
+        pgdelta_core::plan(&from, &to, "<from>", "<to>")
+            .unwrap()
+            .statements()
+            .iter()
+            .flat_map(|s| s.hazards.iter().map(|h| h.code))
+            .collect()
+    };
+    assert!(codes(&volatile).contains(&"volatile-default-rewrite"));
+    assert!(!codes(&immutable).contains(&"volatile-default-rewrite"));
+}
