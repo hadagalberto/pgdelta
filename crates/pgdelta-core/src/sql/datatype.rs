@@ -136,12 +136,15 @@ pub(crate) fn canonical_type(data_type: &DataType) -> Result<String> {
         DataType::GeometricType(kind) => kind.to_string(),
         DataType::Array(elem) => array_string(elem)?,
         DataType::Custom(name, modifiers) => custom_canonical(name, modifiers)?,
-        // Anything else sqlparser can represent but pgdelta has no special
-        // canonical spelling for falls back to the parser's own rendering.
-        // Built-in type keywords are case-insensitive, so lowercasing keeps
-        // the model stable across spellings; quoted identifiers do not
-        // appear in these variants.
-        other => other.to_string().to_ascii_lowercase(),
+        // Every remaining variant is a type of another SQL dialect that
+        // sqlparser can represent (MySQL `TINYINT`, ClickHouse `UInt64`,
+        // BigQuery `STRUCT`, ...). PostgreSQL would reject them, so accepting
+        // them here would only defer the failure to apply time.
+        other => {
+            return Err(Error::Serialization(format!(
+                "{other} is not a PostgreSQL data type"
+            )));
+        }
     };
     Ok(out)
 }
@@ -156,7 +159,7 @@ fn interval_string(
         out.push_str(&fields.to_string().to_ascii_lowercase());
     }
     if let Some(precision) = precision {
-        out.push_str(&format!("({precision})"));
+        out = format!("{out}({precision})");
     }
     out
 }
@@ -234,9 +237,12 @@ fn custom_canonical(name: &ObjectName, modifiers: &[String]) -> Result<String> {
     if modifiers.is_empty() {
         return Ok(base);
     }
+    // Modifiers are kept as written (only trimmed): extension types such as
+    // PostGIS report mixed-case modifiers (`geometry(Point,4326)`) through
+    // `format_type`, so case-folding them would break parity.
     let rendered_modifiers: Vec<String> = modifiers
         .iter()
-        .map(|modifier| modifier.trim().to_ascii_lowercase())
+        .map(|modifier| modifier.trim().to_owned())
         .collect();
     Ok(format!("{base}({})", rendered_modifiers.join(",")))
 }
@@ -327,5 +333,23 @@ mod tests {
                 "type {input:?} must canonicalise to {expected:?}"
             );
         }
+    }
+
+    /// Types of other SQL dialects are rejected instead of being passed
+    /// through: PostgreSQL has no `tinyint` or `mediumint` (Table 8.1 lists
+    /// every built-in name), so accepting them would only move the failure
+    /// to apply time.
+    #[test]
+    fn non_postgres_types_are_rejected() {
+        for input in ["tinyint", "mediumint", "datetime"] {
+            assert!(
+                normalize_type_text(input).is_err(),
+                "{input} is not a PostgreSQL type and must be rejected"
+            );
+        }
+        // Types sqlparser parses as `Custom` stay accepted: `money`,
+        // `inet` and extension types are real PostgreSQL types.
+        assert_eq!(normalize_type_text("money").unwrap(), "money");
+        assert_eq!(normalize_type_text("inet").unwrap(), "inet");
     }
 }
