@@ -29,6 +29,8 @@
 //! performance-critical.
 #![allow(clippy::format_push_string)]
 
+use std::collections::{HashMap, HashSet};
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -346,6 +348,9 @@ fn plan_impl(
 ) -> Result<Plan> {
     let changes = crate::diff::diff(from, to);
     let mut nodes: Vec<PlanNode<PlanStatement>> = Vec::new();
+    // Looked up once per plan rather than per change: parsing every view's
+    // query for every dropped view made planning quadratic (item 9).
+    let drops = DropIndex::new(from, &changes);
 
     // Rename hints run before every drop/create: later statements already
     // reference the new names (the hints were applied to the source model).
@@ -389,7 +394,7 @@ fn plan_impl(
                 // Views reading this table must disappear first: PostgreSQL
                 // refuses DROP TABLE while a view in *any* schema depends
                 // on it (DROP TABLE ... RESTRICT).
-                let after = dropped_view_edges(from, schema, name, &changes);
+                let after = drops.view_edges(schema, name);
                 // A foreign key between two tables dropped in the same plan
                 // makes the drop order cyclic (PostgreSQL reports
                 // "internal error: dependency cycle"). Drop those FK
@@ -407,10 +412,9 @@ fn plan_impl(
                             if ref_schema == schema && ref_table == name {
                                 continue;
                             }
-                            let referenced_dropped = changes.iter().any(|c| {
-                                matches!(c, Change::DropTable { schema: s, name: n }
-                                    if s == ref_schema && n == ref_table)
-                            });
+                            let referenced_dropped = drops
+                                .tables
+                                .contains(&(ref_schema.clone(), ref_table.clone()));
                             if referenced_dropped {
                                 nodes.push(node(
                                     rank::DROP_CONSTRAINT,
@@ -457,19 +461,7 @@ fn plan_impl(
                 let object = qualified(schema, name);
                 // A view that reads this view must be dropped first, even
                 // when it is a plain view reading a materialized view.
-                let mut after = Vec::new();
-                for ((dependent_schema, dependent_name), dependent) in &from.views {
-                    if dependent
-                        .referenced_relations()
-                        .contains(&(schema.clone(), name.clone()))
-                        && changes.iter().any(|c| {
-                            matches!(c, Change::DropView { schema: s, name: n, .. }
-                                if s == dependent_schema && n == dependent_name)
-                        })
-                    {
-                        after.push(format!("drop-view:{dependent_schema}.{dependent_name}"));
-                    }
-                }
+                let after = drops.view_edges(schema, name);
                 nodes.push(PlanNode {
                     rank: rank::DROP_VIEW,
                     key: format!("drop-view:{schema}.{name}"),
@@ -1289,25 +1281,60 @@ pub(crate) fn is_enum_add_value(statement: &PlanStatement) -> bool {
     statement.sql.starts_with("ALTER TYPE ") && statement.sql.contains(" ADD VALUE ")
 }
 
-/// All `DROP VIEW` node keys that must precede a `DROP TABLE` of
-/// `(schema, name)`, regardless of the views' own schemas. PostgreSQL's
-/// `DROP TABLE ... RESTRICT` refuses the drop while any view in any schema
-/// still reads the table.
-fn dropped_view_edges(from: &Catalog, schema: &str, name: &str, changes: &[Change]) -> Vec<String> {
-    from.views
-        .iter()
-        .filter(|(_, view)| {
-            view.referenced_relations()
-                .contains(&(schema.to_owned(), name.to_owned()))
-        })
-        .filter(|((view_schema, view_name), _)| {
-            changes.iter().any(|c| {
-                matches!(c, Change::DropView { schema: s, name: n, .. }
-                    if s == view_schema && n == view_name)
+/// What a plan drops, indexed for the dependency edges of the drop phase.
+struct DropIndex {
+    /// Tables dropped by the plan.
+    tables: HashSet<(String, String)>,
+    /// For each relation, the views dropped by the plan that read it.
+    readers: HashMap<(String, String), Vec<(String, String)>>,
+}
+
+impl DropIndex {
+    fn new(from: &Catalog, changes: &[Change]) -> Self {
+        let mut tables = HashSet::new();
+        let mut dropped_views = HashSet::new();
+        for change in changes {
+            match change {
+                Change::DropTable { schema, name } => {
+                    tables.insert((schema.clone(), name.clone()));
+                }
+                Change::DropView { schema, name, .. } => {
+                    dropped_views.insert((schema.clone(), name.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut readers: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        for (key, view) in &from.views {
+            if !dropped_views.contains(key) {
+                continue;
+            }
+            for relation in view.referenced_relations() {
+                readers.entry(relation).or_default().push(key.clone());
+            }
+        }
+        for list in readers.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        DropIndex { tables, readers }
+    }
+
+    /// All `DROP VIEW` node keys that must precede dropping the relation
+    /// `(schema, name)`, whatever the views' own schemas: PostgreSQL's
+    /// `DROP ... RESTRICT` refuses while any view in any schema still reads
+    /// it, including a plain view reading a materialized view.
+    fn view_edges(&self, schema: &str, name: &str) -> Vec<String> {
+        self.readers
+            .get(&(schema.to_owned(), name.to_owned()))
+            .map(|views| {
+                views
+                    .iter()
+                    .map(|(view_schema, view_name)| format!("drop-view:{view_schema}.{view_name}"))
+                    .collect()
             })
-        })
-        .map(|((view_schema, view_name), _)| format!("drop-view:{view_schema}.{view_name}"))
-        .collect()
+            .unwrap_or_default()
+    }
 }
 
 fn node(
@@ -2440,7 +2467,7 @@ mod tests {
         .expect("parsing");
         let to = crate::source::catalog_from_sql("", "to.sql").expect("parsing");
         let changes = crate::diff::diff(&from, &to);
-        let edges = dropped_view_edges(&from, "public", "t", &changes);
+        let edges = DropIndex::new(&from, &changes).view_edges("public", "t");
         assert!(
             edges.contains(&"drop-view:s.v".to_owned()),
             "cross-schema view must be dropped before the table; got {edges:?}"

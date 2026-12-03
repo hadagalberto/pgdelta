@@ -38,7 +38,7 @@ fn ensure_relation_free(
     index: usize,
     statement: &str,
 ) -> Result<()> {
-    if catalog.relation_names(schema).iter().any(|n| n == name) {
+    if catalog.has_relation(schema, name) {
         return Err(invalid(
             source,
             index,

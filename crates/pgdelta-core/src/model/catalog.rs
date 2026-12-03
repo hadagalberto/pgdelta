@@ -1,10 +1,11 @@
 //! The normalised catalog, plus its schema and extension entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 use serde_json::Value;
 
+use super::constraint::ConstraintKind;
 use super::index::Index;
 use super::objects::{Grant, ObjectRef};
 use super::partition::Partition;
@@ -85,6 +86,77 @@ pub struct Catalog {
     pub comments: BTreeMap<ObjectRef, String>,
     /// Privilege grants, keyed by `(object, grantee)`.
     pub grants: BTreeMap<(ObjectRef, String), Grant>,
+    /// Derived lookup of constraint names, used only while SQL is being
+    /// applied (see [`ConstraintNameIndex`]).
+    pub(crate) constraint_index: ConstraintNameIndex,
+}
+
+/// Constraint names per schema, so that the SQL ingester's name-collision
+/// checks do not scan every table for every statement (that made ingestion
+/// quadratic, improvement item 9).
+///
+/// It is derived state: equality and `Debug` ignore it, and it is trusted
+/// only while `valid`. `apply_statements` builds it, keeps it current
+/// across statements that cannot change another table's constraints, and
+/// invalidates it around everything else and when it returns.
+#[derive(Clone, Default)]
+pub(crate) struct ConstraintNameIndex {
+    valid: bool,
+    /// `(schema, name)` to (constraints with that name, of which have a
+    /// backing index: PRIMARY KEY, UNIQUE, EXCLUDE).
+    names: HashMap<(String, String), (u32, u32)>,
+}
+
+impl PartialEq for ConstraintNameIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ConstraintNameIndex {}
+
+impl std::fmt::Debug for ConstraintNameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConstraintNameIndex")
+    }
+}
+
+impl ConstraintNameIndex {
+    fn add(&mut self, table: &Table) {
+        for constraint in &table.constraints {
+            let entry = self
+                .names
+                .entry((table.schema.clone(), constraint.name.clone()))
+                .or_default();
+            entry.0 += 1;
+            if has_backing_index(&constraint.kind) {
+                entry.1 += 1;
+            }
+        }
+    }
+
+    fn lookup(&self, schema: &str, name: &str) -> Option<(u32, u32)> {
+        if !self.valid {
+            return None;
+        }
+        Some(
+            self.names
+                .get(&(schema.to_owned(), name.to_owned()))
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// PRIMARY KEY, UNIQUE and EXCLUDE constraints own an index relation with
+/// the constraint's name (PostgreSQL docs, CREATE TABLE).
+fn has_backing_index(kind: &ConstraintKind) -> bool {
+    matches!(
+        kind,
+        ConstraintKind::PrimaryKey { .. }
+            | ConstraintKind::Unique { .. }
+            | ConstraintKind::Exclusion { .. }
+    )
 }
 
 impl Catalog {
@@ -137,6 +209,89 @@ impl Catalog {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// Whether `name` is a relation in `schema` (the same set as
+    /// [`Self::relation_names`]), by map lookups: ingestion calls this for
+    /// every statement, and building the name list each time made it
+    /// quadratic (improvement item 9).
+    #[must_use]
+    pub fn has_relation(&self, schema: &str, name: &str) -> bool {
+        let key = (schema.to_owned(), name.to_owned());
+        self.tables.contains_key(&key)
+            || self.indexes.contains_key(&key)
+            || self.views.contains_key(&key)
+            || self.sequences.contains_key(&key)
+            || self.partitions.contains_key(&key)
+    }
+
+    /// The tables of `schema`, in name order.
+    pub fn tables_in<'a>(&'a self, schema: &'a str) -> impl Iterator<Item = &'a Table> + 'a {
+        self.tables
+            .range((schema.to_owned(), String::new())..)
+            .take_while(move |((s, _), _)| s == schema)
+            .map(|(_, table)| table)
+    }
+
+    /// Whether a table of `schema` has a constraint named `name` (see
+    /// [`Self::constraint_names`]), without collecting the names.
+    #[must_use]
+    pub fn has_constraint(&self, schema: &str, name: &str) -> bool {
+        if let Some((total, _)) = self.constraint_index.lookup(schema, name) {
+            return total > 0;
+        }
+        self.tables_in(schema)
+            .any(|table| table.constraints.iter().any(|c| c.name == name))
+    }
+
+    /// Whether a PRIMARY KEY, UNIQUE or EXCLUDE constraint of `schema` is
+    /// named `name`: its backing index is a relation with that name.
+    #[must_use]
+    pub fn has_index_backed_constraint(&self, schema: &str, name: &str) -> bool {
+        if let Some((_, backed)) = self.constraint_index.lookup(schema, name) {
+            return backed > 0;
+        }
+        self.tables_in(schema).any(|table| {
+            table
+                .constraints
+                .iter()
+                .any(|c| c.name == name && has_backing_index(&c.kind))
+        })
+    }
+
+    /// Builds the constraint-name index from the current tables.
+    pub(crate) fn index_constraint_names(&mut self) {
+        let mut index = ConstraintNameIndex {
+            valid: true,
+            names: HashMap::new(),
+        };
+        for table in self.tables.values() {
+            index.add(table);
+        }
+        self.constraint_index = index;
+    }
+
+    /// Adds the constraints of a table that was just created to a valid
+    /// index (a no-op on an invalid one).
+    pub(crate) fn index_new_table(&mut self, schema: &str, name: &str) {
+        if !self.constraint_index.valid {
+            return;
+        }
+        let key = (schema.to_owned(), name.to_owned());
+        match self.tables.get(&key) {
+            Some(table) => self.constraint_index.add(table),
+            None => self.drop_constraint_index(),
+        }
+    }
+
+    /// Marks the constraint-name index stale and frees it.
+    pub(crate) fn drop_constraint_index(&mut self) {
+        self.constraint_index = ConstraintNameIndex::default();
+    }
+
+    /// Whether the constraint-name index is current.
+    pub(crate) fn constraint_index_is_valid(&self) -> bool {
+        self.constraint_index.valid
     }
 
     /// Returns every constraint name currently in `schema` (PostgreSQL

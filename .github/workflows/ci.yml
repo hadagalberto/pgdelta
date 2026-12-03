@@ -51,6 +51,18 @@ jobs:
           PGDELTA_SKIP_LIVE_TESTS: '1'
         run: cargo test --workspace
 
+  scaling:
+    name: scaling (release timings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ingestion and diff scale near-linearly
+        # Timing tests are #[ignore]d: a debug build says nothing about the
+        # algorithm. Bounds: t(4000)/t(1000) < 6, 3000-table diff < 3 s.
+        run: cargo test --release -p pgdelta-core --test scaling -- --ignored --nocapture
+
   msrv:
     name: msrv (rust-version 1.88)
     runs-on: ubuntu-latest

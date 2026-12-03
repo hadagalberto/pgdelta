@@ -32,8 +32,60 @@ pub(crate) fn apply_statements(
     index_base: usize,
 ) -> Result<()> {
     catalog.ensure_schema(PUBLIC_SCHEMA);
-    for (offset, stmt) in statements.iter().enumerate() {
-        apply_statement(catalog, source, index_base + offset, stmt)?;
+    catalog.drop_constraint_index();
+    let result = statements
+        .iter()
+        .enumerate()
+        .try_for_each(|(offset, stmt)| apply_indexed(catalog, source, index_base + offset, stmt));
+    // Callers may mutate the catalog directly afterwards.
+    catalog.drop_constraint_index();
+    result
+}
+
+/// Applies one statement, keeping the constraint-name index current
+/// (item 9). Statements that only add a table, index, view, sequence,
+/// comment or grant cannot change an existing table's constraints, and
+/// `CREATE TABLE` inserts its table only after every name check, so the
+/// index is valid during them and is updated with the new table after.
+/// Any other statement may change constraints part-way through, so it runs
+/// without the index, and the index is rebuilt at the next trusted one.
+fn apply_indexed(
+    catalog: &mut Catalog,
+    source: &str,
+    index: usize,
+    stmt: &ParsedStatement,
+) -> Result<()> {
+    let trusted = matches!(
+        stmt,
+        ParsedStatement::CreateTable { .. }
+            | ParsedStatement::CreateIndex { .. }
+            | ParsedStatement::CreateView { .. }
+            | ParsedStatement::CreateSequence { .. }
+            | ParsedStatement::Comment { .. }
+            | ParsedStatement::Grant { .. }
+            | ParsedStatement::SessionOp
+            | ParsedStatement::OwnerTo { .. }
+    );
+    if !trusted {
+        catalog.drop_constraint_index();
+        return apply_statement(catalog, source, index, stmt);
+    }
+    if !catalog.constraint_index_is_valid() {
+        catalog.index_constraint_names();
+    }
+    let new_table = match stmt {
+        ParsedStatement::CreateTable { name, .. } => {
+            let (schema, table) = resolve_name(name);
+            (!catalog
+                .tables
+                .contains_key(&(schema.clone(), table.clone())))
+            .then_some((schema, table))
+        }
+        _ => None,
+    };
+    apply_statement(catalog, source, index, stmt)?;
+    if let Some((schema, table)) = new_table {
+        catalog.index_new_table(&schema, &table);
     }
     Ok(())
 }
@@ -55,25 +107,12 @@ fn resolve_name(parts: &[String]) -> (String, String) {
     }
 }
 
-/// Relation names occupied in a schema: tables, standalone indexes, and
+/// Whether `name` is occupied in a schema by a table, standalone index, or
 /// the backing indexes of `PRIMARY KEY`/`UNIQUE` constraints (which are
 /// catalog relations sharing the constraint's name — they participate in
 /// PostgreSQL's `ChooseRelationName` collision scan of `pg_class`).
-fn occupied_relation_names(catalog: &Catalog, schema: &str) -> Vec<String> {
-    let mut names = catalog.relation_names(schema);
-    for table in catalog.tables.values().filter(|t| t.schema == schema) {
-        for c in &table.constraints {
-            if matches!(
-                c.kind,
-                ConstraintKind::PrimaryKey { .. }
-                    | ConstraintKind::Unique { .. }
-                    | ConstraintKind::Exclusion { .. }
-            ) {
-                names.push(c.name.clone());
-            }
-        }
-    }
-    names
+fn relation_taken(catalog: &Catalog, schema: &str, name: &str) -> bool {
+    catalog.has_relation(schema, name) || catalog.has_index_backed_constraint(schema, name)
 }
 
 fn same_set(a: &[String], b: &[String]) -> bool {
@@ -377,10 +416,8 @@ fn auto_name(
     constraint: &RawConstraint,
     others: &[String],
 ) -> String {
-    let relations = occupied_relation_names(catalog, schema);
-    let constraints = catalog.constraint_names(schema);
-    let relations_taken = |c: &str| relations.iter().any(|r| r == c);
-    let constraints_taken = |c: &str| constraints.iter().any(|r| r == c);
+    let relations_taken = |c: &str| relation_taken(catalog, schema, c);
+    let constraints_taken = |c: &str| catalog.has_constraint(schema, c);
     match &constraint.kind {
         RawConstraintKind::PrimaryKey { .. } => naming::auto_index_name(
             table,
@@ -443,7 +480,7 @@ fn resolve_fk(
     index: usize,
     fk: &RawForeignKey,
     target: Option<&Table>,
-    unique_indexes: &[&Index],
+    indexes: &std::collections::BTreeMap<(String, String), Index>,
     text: &str,
 ) -> Result<(
     String,
@@ -485,8 +522,14 @@ fn resolve_fk(
                     text,
                 ));
             }
-        } else if !unique_indexes.iter().any(|idx| {
-            idx.unique && idx.predicate.is_none() && index_key_set(idx) == explicit.as_slice()
+        } else if !indexes.values().any(|idx| {
+            // Scanned only when no constraint matches: doing it for every
+            // foreign key made ingestion quadratic (item 9).
+            idx.table_schema == fk.ref_schema
+                && idx.table == fk.ref_table
+                && idx.unique
+                && idx.predicate.is_none()
+                && index_key_set(idx) == explicit.as_slice()
         }) {
             return Err(Error::invalid(
                 source,
@@ -587,13 +630,8 @@ fn build_constraints(
                 } else {
                     catalog.table(&fk.ref_schema, &fk.ref_table)
                 };
-                let unique_indexes: Vec<&Index> = catalog
-                    .indexes
-                    .values()
-                    .filter(|i| i.schema == fk.ref_schema && i.table == fk.ref_table && i.unique)
-                    .collect();
                 let (ref_schema, ref_table, ref_columns, on_delete, on_update, match_type) =
-                    resolve_fk(source, index, fk, target, &unique_indexes, text)?;
+                    resolve_fk(source, index, fk, target, &catalog.indexes, text)?;
                 ConstraintKind::ForeignKey {
                     columns: fk.columns.iter().map(|c| trunc(c)).collect(),
                     ref_schema,
@@ -944,7 +982,7 @@ fn apply_create_table(
 ) -> Result<()> {
     let (schema, name) = resolve_name(name_parts);
     catalog.ensure_schema(&schema);
-    if occupied_relation_names(catalog, &schema).contains(&name) {
+    if relation_taken(catalog, &schema, &name) {
         if if_not_exists {
             return Ok(());
         }
@@ -1432,7 +1470,7 @@ fn apply_alter_action(
         }
         AlterAction::RenameTable { to } => {
             let new_name = trunc(to);
-            if occupied_relation_names(catalog, schema).contains(&new_name) {
+            if relation_taken(catalog, schema, &new_name) {
                 return Err(Error::invalid(
                     source,
                     index,
@@ -2013,8 +2051,7 @@ fn apply_create_index(
         (n, s)
     } else {
         let additions = index_key_set_from(&raw.columns);
-        let relations = occupied_relation_names(catalog, &table_schema);
-        let relations_taken = |c: &str| relations.iter().any(|r| r == c);
+        let relations_taken = |c: &str| relation_taken(catalog, &table_schema, c);
         let no_constraints: fn(&str) -> bool = |_| false;
         let auto = naming::auto_index_name(
             &table_name,
@@ -2028,7 +2065,7 @@ fn apply_create_index(
         (auto, table_schema.clone())
     };
 
-    if occupied_relation_names(catalog, &schema).contains(&name) {
+    if relation_taken(catalog, &schema, &name) {
         if raw.if_not_exists {
             return Ok(());
         }
@@ -2141,8 +2178,7 @@ fn apply_alter_index_rename(
         ));
     };
     let new_name = naming::truncate_ident(new_name);
-    let relations = occupied_relation_names(catalog, &schema);
-    if relations.contains(&new_name) && new_name != old {
+    if new_name != old && relation_taken(catalog, &schema, &new_name) {
         return Err(Error::invalid(
             source,
             index,
