@@ -490,6 +490,31 @@ fn first_difference(left: &str, right: &str) -> String {
     )
 }
 
+/// The TLS matrix entry must really run over TLS: `sslmode=require` with
+/// pgdelta's own connector, checked through `pg_stat_ssl` (PostgreSQL docs,
+/// `pg_stat_ssl`).
+#[tokio::test]
+async fn tls_matrix_entry_is_encrypted() {
+    let Some(base) = test_url() else {
+        return;
+    };
+    let (client, driver) = connect_test(&base).await;
+    let encrypted: bool = client
+        .query_one(
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .expect("reading pg_stat_ssl")
+        .get(0);
+    if env_flag("PGDELTA_TEST_EXPECT_TLS") {
+        assert!(encrypted, "the TLS job connected without TLS");
+        println!("connected over TLS");
+    }
+    drop(client);
+    driver.abort();
+}
+
 #[tokio::test]
 async fn generated_migration_converges_on_live_postgres() {
     let Some(base) = test_url() else {

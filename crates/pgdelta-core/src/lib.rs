@@ -15,6 +15,7 @@
 
 pub mod apply;
 pub mod apply_objects;
+pub mod connection;
 pub mod dep;
 pub mod diff;
 pub mod error;

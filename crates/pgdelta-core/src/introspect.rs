@@ -40,56 +40,43 @@ use crate::model::{
     TriggerLevel, TriggerTiming, View, Volatility,
 };
 
-/// Connects to `url`. TLS is used when the connection string asks for it
-/// (`sslmode=require`/`verify-full`/`verify-ca`, or `ssl=true`); otherwise
-/// `NoTls` is used, which is what local development and the CI service
-/// containers need. The rustls connector uses Mozilla's bundled root store.
+/// Connects to `url` with libpq's TLS semantics (see [`crate::connection`]):
+/// `sslmode` defaults to `prefer`, `require` encrypts without verifying,
+/// `verify-ca`/`verify-full` verify against `sslrootcert` or the bundled
+/// Mozilla roots. A missing password is looked up in `PGPASSWORD` and the
+/// password file.
 ///
 /// # Errors
 ///
-/// Returns a [`Error::Database`] when the connection cannot be established.
+/// Returns a [`Error::Database`] when the connection cannot be established
+/// (the message carries the URL with its password redacted), and the
+/// errors of [`crate::connection::parse_connection`] and
+/// [`crate::connection::tls_config`].
 pub async fn connect(url: &str) -> Result<(Client, JoinHandle<()>)> {
-    if tls_requested(url) {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(config);
-        connect_with(url, tls).await
-    } else {
-        connect_with(url, NoTls).await
+    let spec = crate::connection::parse_connection(url)?;
+    let context = format!("connecting to {}", crate::source::redact(url));
+    if spec.mode == crate::connection::TlsMode::Disable {
+        return connect_with(&spec.config, NoTls, context).await;
     }
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(crate::connection::tls_config(&spec)?);
+    connect_with(&spec.config, tls, context).await
 }
 
-fn tls_requested(url: &str) -> bool {
-    let query = url.split_once('?').map_or("", |(_, q)| q);
-    query.split('&').any(|pair| {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        key.eq_ignore_ascii_case("sslmode")
-            && matches!(
-                value.to_ascii_lowercase().as_str(),
-                "require" | "verify-ca" | "verify-full"
-            )
-    }) || query
-        .split('&')
-        .any(|pair| pair.eq_ignore_ascii_case("ssl=true"))
-}
-
-async fn connect_with<T>(url: &str, tls: T) -> Result<(Client, JoinHandle<()>)>
+async fn connect_with<T>(
+    config: &tokio_postgres::Config,
+    tls: T,
+    context: String,
+) -> Result<(Client, JoinHandle<()>)>
 where
     T: tokio_postgres::tls::MakeTlsConnect<Socket> + Send + 'static,
     T::Stream: Send,
     T::TlsConnect: Send,
     <T::TlsConnect as tokio_postgres::tls::TlsConnect<Socket>>::Future: Send,
 {
-    let (client, connection) =
-        tokio_postgres::connect(url, tls)
-            .await
-            .map_err(|inner| Error::Database {
-                context: format!("connecting to {url}"),
-                inner,
-            })?;
+    let (client, connection) = config
+        .connect(tls)
+        .await
+        .map_err(|inner| Error::Database { context, inner })?;
     let driver = tokio::spawn(async move {
         if let Err(error) = connection.await {
             eprintln!("pgdelta: connection driver ended: {error}");

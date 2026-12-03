@@ -29,6 +29,19 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: rustls uses ring only (no aws-lc-rs)
+        # rustls' default aws-lc-rs provider next to `ring` made every TLS
+        # connection panic ("Could not automatically determine the
+        # process-level CryptoProvider"); keep it out of the build.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo tree -e features -i rustls > rustls-features.txt
+          if grep -q aws-lc rustls-features.txt; then
+            cat rustls-features.txt
+            echo "aws-lc-rs is enabled for rustls" >&2
+            exit 1
+          fi
       - name: build
         run: cargo build --workspace
       - name: tests
@@ -39,12 +52,17 @@ jobs:
         run: cargo test --workspace
 
   integration-postgres:
-    name: postgres ${{ matrix.postgres }}
+    name: postgres ${{ matrix.postgres }}${{ matrix.tls && ' (TLS)' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         postgres: ['13', '14', '15', '16', '17', '18']
+        tls: [false]
+        include:
+          # The whole live suite once more over TLS (sslmode=require).
+          - postgres: '17'
+            tls: true
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -60,7 +78,8 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     env:
-      PGDELTA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      PGDELTA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres${{ matrix.tls && '?sslmode=require' || '' }}
+      PGDELTA_TEST_EXPECT_TLS: ${{ matrix.tls && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -77,6 +96,27 @@ jobs:
             sudo apt-get install -y postgresql-client-18
           fi
           /usr/lib/postgresql/18/bin/pg_dump --version
+      - name: Enable TLS on the server
+        # Service containers cannot take `-c ssl=on`, but `ssl` is reloadable:
+        # copy a throwaway self-signed certificate into the data directory
+        # and turn TLS on with ALTER SYSTEM + pg_reload_conf().
+        if: matrix.tls
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+          PGPASSWORD: postgres
+        run: |
+          openssl req -new -x509 -days 2 -nodes -subj "/CN=localhost" \
+            -keyout server.key -out server.crt
+          docker cp server.crt "$CONTAINER":/var/lib/postgresql/data/server.crt
+          docker cp server.key "$CONTAINER":/var/lib/postgresql/data/server.key
+          docker exec "$CONTAINER" chown postgres:postgres \
+            /var/lib/postgresql/data/server.crt /var/lib/postgresql/data/server.key
+          docker exec "$CONTAINER" chmod 600 /var/lib/postgresql/data/server.key
+          /usr/lib/postgresql/18/bin/psql -h localhost -U postgres \
+            -c "ALTER SYSTEM SET ssl = on" -c "SELECT pg_reload_conf()"
+          /usr/lib/postgresql/18/bin/psql \
+            "postgres://postgres:postgres@localhost/postgres?sslmode=require" \
+            -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
       - name: Snapshot, property, parity and live convergence tests
         # Introspection is in-process (tokio-postgres); the convergence
         # authority is the pg_dump 18 binary installed above. Serial
