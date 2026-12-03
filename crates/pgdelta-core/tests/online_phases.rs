@@ -1,0 +1,171 @@
+//! `--online` plans run in phases (improvement item 4).
+//!
+//! PostgreSQL holds a lock until the end of its transaction (docs,
+//! "Explicit Locking"). `ADD CONSTRAINT ... NOT VALID` takes ACCESS
+//! EXCLUSIVE for a CHECK and SHARE ROW EXCLUSIVE for a FOREIGN KEY, while
+//! `VALIDATE CONSTRAINT` needs only SHARE UPDATE EXCLUSIVE (ALTER TABLE,
+//! Notes). So an online plan must COMMIT between the two, or the
+//! validation scan runs under the strong lock. Expected scripts are written
+//! by hand from those rules.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use pgdelta_core::plan::render_sql;
+use pgdelta_core::{PlanOptions, catalog_from_sql, plan_with_options};
+
+fn online_plan(from: &str, to: &str, options: &PlanOptions) -> pgdelta_core::Plan {
+    let from = catalog_from_sql(from, "from.sql").expect("from");
+    let to = catalog_from_sql(to, "to.sql").expect("to");
+    plan_with_options(&from, &to, "<from>", "<to>", options).expect("planning")
+}
+
+/// The script without its comment header.
+fn body(script: &str) -> String {
+    script
+        .lines()
+        .skip_while(|line| line.starts_with("--") || line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn online_validate_runs_in_its_own_transaction() {
+    let plan = online_plan(
+        "CREATE TABLE t (a int);",
+        "CREATE TABLE t (a int, CONSTRAINT a_positive CHECK (a > 0));",
+        &PlanOptions {
+            online: true,
+            ..PlanOptions::default()
+        },
+    );
+    let expected = "\
+BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE \"public\".\"t\" ADD CONSTRAINT \"a_positive\" CHECK (\"a\" > 0) NOT VALID;
+
+COMMIT;
+
+BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE \"public\".\"t\" VALIDATE CONSTRAINT \"a_positive\";
+
+COMMIT;";
+    assert_eq!(body(&render_sql(&plan)), expected);
+    let (destructive, locking) = (plan.summary().destructive, plan.summary().locking);
+    assert_eq!(
+        (destructive, locking),
+        (0, 0),
+        "an online plan has no lock hazards"
+    );
+}
+
+/// Every phase property at once, on a plan with a CHECK, a foreign key, a
+/// SET NOT NULL and an index: each VALIDATE is alone in a later
+/// transaction than its ADD, SET NOT NULL comes after the validation of its
+/// helper check, every transactional block starts with `SET LOCAL
+/// lock_timeout`, and the index is built CONCURRENTLY outside a
+/// transaction.
+#[test]
+fn online_phases_hold_for_a_mixed_plan() {
+    let plan = online_plan(
+        "CREATE TABLE users (id bigint PRIMARY KEY);
+         CREATE TABLE posts (id bigint PRIMARY KEY, user_id bigint, title text);",
+        "CREATE TABLE users (id bigint PRIMARY KEY);
+         CREATE TABLE posts (id bigint PRIMARY KEY,
+             user_id bigint NOT NULL REFERENCES users (id),
+             title text CHECK (title <> ''));
+         CREATE INDEX posts_user_id_idx ON posts (user_id);",
+        &PlanOptions {
+            online: true,
+            lock_timeout: Some("2s".to_owned()),
+            statement_timeout: Some("10min".to_owned()),
+            ..PlanOptions::default()
+        },
+    );
+    let script = render_sql(&plan);
+    let blocks: Vec<&str> = script.split("BEGIN;").skip(1).collect();
+    for block in &blocks {
+        assert!(
+            block.trim_start().starts_with(
+                "SET LOCAL lock_timeout = '2s';\nSET LOCAL statement_timeout = '10min';"
+            ),
+            "block without timeouts: {block}"
+        );
+    }
+    let position = |needle: &str| {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} not in\n{script}"))
+    };
+    let block_of = |needle: &str| script[..position(needle)].matches("BEGIN;").count();
+    for constraint in ["posts_title_check", "posts_user_id_fkey"] {
+        let add = block_of(&format!("ADD CONSTRAINT \"{constraint}\""));
+        let validate = block_of(&format!("VALIDATE CONSTRAINT \"{constraint}\""));
+        assert!(
+            validate > add,
+            "{constraint}: VALIDATE shares a block with ADD\n{script}"
+        );
+    }
+    for block in &blocks {
+        assert!(block.matches("VALIDATE CONSTRAINT").count() <= 1, "{block}");
+    }
+    let set_not_null = block_of("SET NOT NULL");
+    let helper_validates: Vec<usize> = script
+        .match_indices("VALIDATE CONSTRAINT")
+        .map(|(at, _)| script[..at].matches("BEGIN;").count())
+        .collect();
+    assert!(
+        helper_validates.iter().all(|block| *block < set_not_null),
+        "SET NOT NULL must follow every VALIDATE\n{script}"
+    );
+    let concurrent = position("CREATE INDEX CONCURRENTLY");
+    assert!(
+        script[..concurrent].contains("SET lock_timeout = '2s';"),
+        "the non-transactional section sets the session timeout\n{script}"
+    );
+    assert!(script.rfind("COMMIT;").unwrap() < concurrent);
+}
+
+#[test]
+fn timeouts_are_opt_in_without_online() {
+    let plain = online_plan(
+        "CREATE TABLE t (a int);",
+        "CREATE TABLE t (a int, b int);",
+        &PlanOptions::default(),
+    );
+    assert!(!render_sql(&plain).contains("lock_timeout"));
+    let explicit = online_plan(
+        "CREATE TABLE t (a int);",
+        "CREATE TABLE t (a int, b int);",
+        &PlanOptions {
+            lock_timeout: Some("750ms".to_owned()),
+            ..PlanOptions::default()
+        },
+    );
+    assert!(render_sql(&explicit).contains("BEGIN;\n\nSET LOCAL lock_timeout = '750ms';\n\n"));
+}
+
+/// The value is rendered inside a quoted literal, so only the documented
+/// integer-with-unit form is accepted (PostgreSQL docs, "Parameter Names
+/// and Values").
+#[test]
+fn timeout_values_are_validated() {
+    for ok in ["5s", "500ms", "0", "15min", "1h", "250us", "2d"] {
+        assert!(pgdelta_core::plan::parse_timeout(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "5 s",
+        "1.5s",
+        "5sec",
+        "5s'; DROP TABLE t; --",
+        "-1s",
+        "s",
+    ] {
+        assert!(pgdelta_core::plan::parse_timeout(bad).is_err(), "{bad}");
+    }
+}

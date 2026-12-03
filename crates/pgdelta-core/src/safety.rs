@@ -129,6 +129,9 @@ pub struct StatementInput<'a> {
     /// `Some(true/false)` when placement is known (generated plans);
     /// `None` to infer it from `BEGIN`/`COMMIT` (handwritten scripts).
     pub transactional: Option<bool>,
+    /// `true` for the first statement of a plan section: a new
+    /// transaction block starts here (generated plans only).
+    pub block_start: bool,
 }
 
 impl<'a> StatementInput<'a> {
@@ -138,6 +141,7 @@ impl<'a> StatementInput<'a> {
         StatementInput {
             sql,
             transactional: None,
+            block_start: false,
         }
     }
 }
@@ -262,6 +266,9 @@ struct ScriptState {
     /// Constraint name -> (table, optional `IS NOT NULL` column).
     add_checks: BTreeMap<(String, String), (String, Option<String>)>,
     validated_not_null: BTreeSet<(String, String)>,
+    /// `(table, constraint)` added `NOT VALID` in the current transaction
+    /// block; cleared at every block boundary.
+    not_valid_in_block: BTreeSet<(String, String)>,
 }
 
 /// Analyses a sequence of statements, returning hazards per statement.
@@ -278,15 +285,20 @@ pub fn analyze_statements(inputs: &[StatementInput<'_>]) -> Vec<Vec<Hazard>> {
     for input in inputs {
         let normalized = normalize(input.sql);
         let transactional = input.transactional.unwrap_or(state.inside_transaction);
+        if input.block_start {
+            state.not_valid_in_block.clear();
+        }
         let hazards = analyze_one(&normalized, transactional, &mut state);
         if input.transactional.is_none() {
             if starts_with_word(&normalized, "begin") {
                 state.inside_transaction = true;
+                state.not_valid_in_block.clear();
             } else if starts_with_word(&normalized, "commit")
                 || starts_with_word(&normalized, "rollback")
                 || starts_with_word(&normalized, "end")
             {
                 state.inside_transaction = false;
+                state.not_valid_in_block.clear();
             }
         }
         results.push(hazards);
@@ -384,10 +396,28 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
         ));
     }
 
+    if adding_constraint && n.contains(" not valid") && transactional {
+        let table = token_after(n, "alter table ").map(|t| bare_name(&t));
+        let constraint = token_after(n, "add constraint ").map(|c| bare_name(&c));
+        if let (Some(table), Some(constraint)) = (table, constraint) {
+            state.not_valid_in_block.insert((table, constraint));
+        }
+    }
+
     if n.contains(" validate constraint ") {
         let constraint =
             token_after(n, " validate constraint ").map_or_else(String::new, |c| bare_name(&c));
         let table = token_after(n, "alter table ").map_or_else(String::new, |t| bare_name(&t));
+        if transactional
+            && state
+                .not_valid_in_block
+                .contains(&(table.clone(), constraint.clone()))
+        {
+            out.push(locking(
+                "validate-in-same-transaction",
+                "VALIDATE CONSTRAINT runs in the transaction that added the constraint NOT VALID, so the validation scan runs while ADD CONSTRAINT's lock is still held (ACCESS EXCLUSIVE for CHECK, SHARE ROW EXCLUSIVE for FOREIGN KEY; locks last until the transaction ends, PostgreSQL ALTER TABLE Notes and Explicit Locking). COMMIT between the two.",
+            ));
+        }
         if let Some((_, Some(column))) = state.add_checks.remove(&(table.clone(), constraint)) {
             state.validated_not_null.insert((table, column));
         }
@@ -500,9 +530,11 @@ pub(crate) fn analyze_plan(plan: &mut Plan, from: &Catalog, to: &Catalog) {
             section
                 .statements
                 .iter()
-                .map(move |statement| StatementInput {
+                .enumerate()
+                .map(move |(position, statement)| StatementInput {
                     sql: &statement.sql,
                     transactional: Some(section.transactional),
+                    block_start: position == 0,
                 })
         })
         .collect();
@@ -663,8 +695,26 @@ fn numeric_parts(t: &str) -> Option<(u32, u32)> {
 /// * `CREATE INDEX` becomes `CREATE INDEX CONCURRENTLY` and moves to the
 ///   non-transactional section. Partitioned tables are left alone because
 ///   concurrent builds there are unsupported (CREATE INDEX docs).
+///
+/// The result is a list of **phases**, because a lock is held until its
+/// transaction ends (PostgreSQL docs, Explicit Locking): if `VALIDATE`
+/// ran in the transaction of its `ADD ... NOT VALID`, the validation scan
+/// would run under ADD's ACCESS EXCLUSIVE (CHECK) or SHARE ROW EXCLUSIVE
+/// (FOREIGN KEY) lock, which is exactly what the rewrite is meant to avoid.
+///
+/// 1. any `ALTER TYPE ... ADD VALUE` block, unchanged;
+/// 2. the main transaction, with every constraint added `NOT VALID`;
+/// 3. each `VALIDATE CONSTRAINT` in its own transaction (it takes only
+///    SHARE UPDATE EXCLUSIVE, ALTER TABLE docs);
+/// 4. one transaction with the `SET NOT NULL`s (which now find a valid
+///    `IS NOT NULL` check and skip the scan) and the helper drops;
+/// 5. the non-transactional section (`CONCURRENTLY`).
 pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
-    let mut statements = Vec::with_capacity(plan.statements().len());
+    let mut leading = Vec::new();
+    let mut main = Vec::new();
+    let mut validates = Vec::new();
+    let mut finish = Vec::new();
+    let mut non_transactional = Vec::new();
     let mut concurrent = Vec::new();
     let mut used_names: BTreeSet<String> = plan
         .statements()
@@ -673,118 +723,130 @@ pub(crate) fn rewrite_online(plan: &mut Plan, from: &Catalog, to: &Catalog) {
         .collect();
     let mut validated_columns: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for statement in plan.statements() {
-        let n = normalize(&statement.sql);
-        let table = token_after(&n, "alter table ").map(|t| bare_name(&t));
-        if let Some(constraint) = token_after(&n, " add constraint ").map(|c| bare_name(&c))
-            && is_check(&n)
-            && !n.contains(" not valid")
+    for section in &plan.sections {
+        if section.transactional
+            && !section.statements.is_empty()
+            && section
+                .statements
+                .iter()
+                .all(crate::plan::is_enum_add_value)
         {
-            let mut add = statement.clone();
-            add.sql = insert_not_valid(&statement.sql);
-            add.hazards.clear();
-            statements.push(add);
-            let column = not_null_check_column(&n);
-            let qual = token_after(&n, "alter table ").unwrap_or_default();
-            statements.push(validate_statement(
-                &format!(
-                    "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
-                    quote_ident(&constraint)
-                ),
-                &format!("{}.{}", table.clone().unwrap_or_default(), constraint),
-            ));
-            if let (Some(table), Some(column)) = (table.clone(), column) {
-                validated_columns.insert((table, column));
+            leading.push(section.clone());
+            continue;
+        }
+        for statement in &section.statements {
+            if !statement.transactional || !section.transactional {
+                non_transactional.push(statement.clone());
+                continue;
             }
-            continue;
-        }
-        if n.contains(" add constraint ") && is_foreign_key(&n) && !n.contains(" not valid") {
-            let mut add = statement.clone();
-            add.sql = insert_not_valid(&statement.sql);
-            add.hazards.clear();
-            statements.push(add);
-            let constraint =
-                token_after(&n, " add constraint ").map_or_else(String::new, |c| bare_name(&c));
-            let qual = token_after(&n, "alter table ").unwrap_or_default();
-            statements.push(validate_statement(
-                &format!(
-                    "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
-                    quote_ident(&constraint)
-                ),
-                &format!("{}.{}", table.clone().unwrap_or_default(), constraint),
-            ));
-            continue;
-        }
-        if n.contains(" set not null") {
-            let column = token_after(&n, " alter column ").map(|c| bare_name(&c));
-            if let (Some(table), Some(column)) = (table.clone(), column.clone())
-                && !validated_columns.contains(&(table.clone(), column.clone()))
+            let n = normalize(&statement.sql);
+            let table = token_after(&n, "alter table ").map(|t| bare_name(&t));
+            if let Some(constraint) = token_after(&n, " add constraint ").map(|c| bare_name(&c))
+                && is_check(&n)
+                && !n.contains(" not valid")
             {
+                let mut add = statement.clone();
+                add.sql = insert_not_valid(&statement.sql);
+                add.hazards.clear();
+                main.push(add);
+                let column = not_null_check_column(&n);
                 let qual = token_after(&n, "alter table ").unwrap_or_default();
-                let check = unique_check_name(from, to, &used_names, &table, &column);
-                used_names.insert(check.clone());
-                let check_sql = format!(
-                    "ALTER TABLE {qual} ADD CONSTRAINT {} CHECK ({} IS NOT NULL) NOT VALID;",
-                    quote_ident(&check),
-                    quote_ident(&column)
-                );
-                statements.push(validate_statement(&check_sql, &format!("{table}.{check}")));
-                statements.push(validate_statement(
+                validates.push(validate_statement(
                     &format!(
                         "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
-                        quote_ident(&check)
+                        quote_ident(&constraint)
                     ),
-                    &format!("{table}.{check}"),
+                    &format!("{}.{}", table.clone().unwrap_or_default(), constraint),
                 ));
-                statements.push(statement.clone());
-                statements.push(validate_statement(
+                if let (Some(table), Some(column)) = (table.clone(), column) {
+                    validated_columns.insert((table, column));
+                }
+                continue;
+            }
+            if n.contains(" add constraint ") && is_foreign_key(&n) && !n.contains(" not valid") {
+                let mut add = statement.clone();
+                add.sql = insert_not_valid(&statement.sql);
+                add.hazards.clear();
+                main.push(add);
+                let constraint =
+                    token_after(&n, " add constraint ").map_or_else(String::new, |c| bare_name(&c));
+                let qual = token_after(&n, "alter table ").unwrap_or_default();
+                validates.push(validate_statement(
                     &format!(
-                        "ALTER TABLE {qual} DROP CONSTRAINT {};",
-                        quote_ident(&check)
+                        "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
+                        quote_ident(&constraint)
                     ),
-                    &format!("{table}.{check}"),
+                    &format!("{}.{}", table.clone().unwrap_or_default(), constraint),
                 ));
                 continue;
             }
+            if n.contains(" set not null") {
+                let column = token_after(&n, " alter column ").map(|c| bare_name(&c));
+                if let (Some(table), Some(column)) = (table.clone(), column.clone()) {
+                    if validated_columns.contains(&(table.clone(), column.clone())) {
+                        // The target adds its own `CHECK (col IS NOT NULL)`;
+                        // SET NOT NULL must wait until that check is valid.
+                        finish.push(statement.clone());
+                    } else {
+                        let qual = token_after(&n, "alter table ").unwrap_or_default();
+                        let check = unique_check_name(from, to, &used_names, &table, &column);
+                        used_names.insert(check.clone());
+                        let check_sql = format!(
+                            "ALTER TABLE {qual} ADD CONSTRAINT {} CHECK ({} IS NOT NULL) NOT VALID;",
+                            quote_ident(&check),
+                            quote_ident(&column)
+                        );
+                        main.push(validate_statement(&check_sql, &format!("{table}.{check}")));
+                        validates.push(validate_statement(
+                            &format!(
+                                "ALTER TABLE {qual} VALIDATE CONSTRAINT {};",
+                                quote_ident(&check)
+                            ),
+                            &format!("{table}.{check}"),
+                        ));
+                        finish.push(statement.clone());
+                        finish.push(validate_statement(
+                            &format!(
+                                "ALTER TABLE {qual} DROP CONSTRAINT {};",
+                                quote_ident(&check)
+                            ),
+                            &format!("{table}.{check}"),
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if (n.starts_with("create index ") || n.starts_with("create unique index "))
+                && !n.contains(" concurrently ")
+                && !partitioned_index(from, to, &statement.object)
+            {
+                let mut index = statement.clone();
+                index.sql = insert_concurrently(&statement.sql);
+                index.transactional = false;
+                index.hazards.clear();
+                concurrent.push(index);
+                continue;
+            }
+            main.push(statement.clone());
         }
-        if (n.starts_with("create index ") || n.starts_with("create unique index "))
-            && !n.contains(" concurrently ")
-            && !partitioned_index(from, to, &statement.object)
-        {
-            let mut index = statement.clone();
-            index.sql = insert_concurrently(&statement.sql);
-            index.transactional = false;
-            index.hazards.clear();
-            concurrent.push(index);
-            continue;
-        }
-        statements.push(statement.clone());
     }
-    statements.extend(concurrent);
+    non_transactional.extend(concurrent);
 
-    let mut sections = Vec::new();
-    let transactional: Vec<_> = statements
-        .iter()
-        .filter(|s| s.transactional)
-        .cloned()
-        .collect();
-    let non_transactional: Vec<_> = statements
-        .iter()
-        .filter(|s| !s.transactional)
-        .cloned()
-        .collect();
-    if !transactional.is_empty() {
-        sections.push(PlanSection {
-            transactional: true,
-            statements: transactional,
-        });
+    let mut sections = leading;
+    let mut push = |transactional: bool, statements: Vec<PlanStatement>| {
+        if !statements.is_empty() {
+            sections.push(PlanSection {
+                transactional,
+                statements,
+            });
+        }
+    };
+    push(true, main);
+    for validate in validates {
+        push(true, vec![validate]);
     }
-    if !non_transactional.is_empty() {
-        sections.push(PlanSection {
-            transactional: false,
-            statements: non_transactional,
-        });
-    }
+    push(true, finish);
+    push(false, non_transactional);
     plan.sections = sections;
 }
 
@@ -1038,6 +1100,52 @@ mod tests {
             found[2].is_empty(),
             "SET NOT NULL must be safe after VALIDATE"
         );
+    }
+
+    /// ALTER TABLE Notes: ADD CONSTRAINT takes ACCESS EXCLUSIVE (CHECK) or
+    /// SHARE ROW EXCLUSIVE (FOREIGN KEY), and Explicit Locking: a lock is
+    /// held until the transaction ends. VALIDATE in the same block therefore
+    /// scans under the strong lock; after a COMMIT it does not.
+    #[test]
+    fn validate_in_same_transaction_is_a_hazard() {
+        let same_block = [
+            "BEGIN;",
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a>0) NOT VALID;",
+            "ALTER TABLE t VALIDATE CONSTRAINT c;",
+            "COMMIT;",
+        ];
+        let inputs: Vec<_> = same_block.iter().map(|s| StatementInput::sql(s)).collect();
+        let found = analyze_statements(&inputs);
+        assert!(
+            found[2]
+                .iter()
+                .any(|h| h.code == "validate-in-same-transaction"
+                    && h.category == HazardCategory::Locking),
+            "{found:?}"
+        );
+
+        let separate_blocks = [
+            "BEGIN;",
+            "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (id) NOT VALID;",
+            "COMMIT;",
+            "BEGIN;",
+            "ALTER TABLE t VALIDATE CONSTRAINT fk;",
+            "COMMIT;",
+        ];
+        let inputs: Vec<_> = separate_blocks
+            .iter()
+            .map(|s| StatementInput::sql(s))
+            .collect();
+        let found = analyze_statements(&inputs);
+        assert!(found.iter().all(Vec::is_empty), "{found:?}");
+
+        // Autocommit (no BEGIN): every statement is its own transaction.
+        let autocommit = [
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a>0) NOT VALID;",
+            "ALTER TABLE t VALIDATE CONSTRAINT c;",
+        ];
+        let inputs: Vec<_> = autocommit.iter().map(|s| StatementInput::sql(s)).collect();
+        assert!(analyze_statements(&inputs).iter().all(Vec::is_empty));
     }
 
     #[test]

@@ -467,6 +467,7 @@ proptest! {
         let options = PlanOptions {
             online: true,
             renames: Vec::new(),
+            ..PlanOptions::default()
         };
         let planned = plan_with_options(&a, &b, "<a>", "<b>", &options).unwrap();
         let script = pgdelta_core::plan::render_sql(&planned);

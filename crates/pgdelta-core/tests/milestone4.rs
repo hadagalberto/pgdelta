@@ -23,7 +23,11 @@ fn make(
 ) -> (pgdelta_core::Plan, String, Catalog, Catalog) {
     let from = catalog_from_sql(from_sql, "<from>").unwrap();
     let to = catalog_from_sql(to_sql, "<to>").unwrap();
-    let options = PlanOptions { online, renames };
+    let options = PlanOptions {
+        online,
+        renames,
+        ..PlanOptions::default()
+    };
     let planned = plan_with_options(&from, &to, "<from>", "<to>", &options).unwrap();
     let sql = pgdelta_core::plan::render_sql(&planned);
     (planned, sql, from, to)
@@ -214,6 +218,7 @@ fn rename_hints_are_strict_and_never_guessed() {
     let options = PlanOptions {
         online: false,
         renames: vec![parse_rename_hint("table.missing=b").unwrap()],
+        ..PlanOptions::default()
     };
     assert!(plan_with_options(&from_cat, &to_cat, "<from>", "<to>", &options).is_err());
     assert!(parse_rename_hint("column.email=contact").is_err());

@@ -814,3 +814,148 @@ async fn shadow_mode_matches_sql_file_model() {
     }
     admin_driver.abort();
 }
+
+/// Runs a plan the way its script says: each transactional section as one
+/// `BEGIN ... COMMIT` batch, each non-transactional statement on its own
+/// (a multi-statement query string is an implicit transaction block, where
+/// `CREATE INDEX CONCURRENTLY` is refused).
+fn section_batches(plan: &pgdelta_core::Plan) -> Vec<String> {
+    let mut batches = Vec::new();
+    for section in &plan.sections {
+        let set = if section.transactional {
+            "SET LOCAL"
+        } else {
+            "SET"
+        };
+        let mut settings = String::new();
+        if let Some(value) = &plan.timeouts.lock_timeout {
+            settings += &[set, " lock_timeout = '", value, "';\n"].concat();
+        }
+        if let Some(value) = &plan.timeouts.statement_timeout {
+            settings += &[set, " statement_timeout = '", value, "';\n"].concat();
+        }
+        if section.transactional {
+            let body: Vec<&str> = section.statements.iter().map(|s| s.sql.as_str()).collect();
+            batches.push(format!("BEGIN;\n{settings}{}\nCOMMIT;", body.join("\n")));
+        } else {
+            for statement in &section.statements {
+                if !settings.is_empty() {
+                    batches.push(settings.clone());
+                }
+                batches.push(statement.sql.clone());
+            }
+        }
+    }
+    batches
+}
+
+/// Improvement item 4: with `--online`, `VALIDATE CONSTRAINT` runs in its
+/// own transaction, so while it scans the table the session holds only
+/// SHARE UPDATE EXCLUSIVE on it (ALTER TABLE docs) — never the ACCESS
+/// EXCLUSIVE that `ADD CONSTRAINT ... CHECK` took (locks last until the end
+/// of their transaction, Explicit Locking). Session B watches `pg_locks`
+/// while session A validates a deliberately slow CHECK. The whole phased
+/// plan must also run and converge.
+#[tokio::test]
+async fn online_plan_never_holds_access_exclusive_during_validate() {
+    let Some(base) = test_url() else {
+        return;
+    };
+    let (admin, admin_driver) = connect_test(&base).await;
+    let database = run_suffix("pgdelta_online");
+    create_database(&admin, &database).await;
+    let url = with_database(&base, &database);
+    let (session_a, driver_a) = connect_test(&url).await;
+    let (session_b, driver_b) = connect_test(&url).await;
+    let session_a = std::sync::Arc::new(session_a);
+
+    // 1500 rows x 2 ms per row: the validation scan takes about 3 s.
+    let from_sql = "CREATE FUNCTION slow_positive(v integer) RETURNS boolean \
+                    LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM pg_sleep(0.002); RETURN v > 0; END $$;\n\
+                    CREATE TABLE t (id integer NOT NULL, a integer);\n";
+    let to_sql = "CREATE FUNCTION slow_positive(v integer) RETURNS boolean \
+                  LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM pg_sleep(0.002); RETURN v > 0; END $$;\n\
+                  CREATE TABLE t (id integer NOT NULL, a integer NOT NULL, \
+                  CONSTRAINT t_a_slow CHECK (slow_positive(a)));\n\
+                  CREATE INDEX t_a_idx ON t (a);\n";
+    apply_sql(&session_a, from_sql, "online: from").await;
+    apply_sql(
+        &session_a,
+        "INSERT INTO t SELECT g, g FROM generate_series(1, 1500) AS g;",
+        "online: rows",
+    )
+    .await;
+    let from_model = catalog_from_sql(from_sql, "from.sql").expect("from.sql");
+    let to_model = catalog_from_sql(to_sql, "to.sql").expect("to.sql");
+    let planned = pgdelta_core::plan_with_options(
+        &from_model,
+        &to_model,
+        "<from>",
+        "<to>",
+        &pgdelta_core::PlanOptions {
+            online: true,
+            ..pgdelta_core::PlanOptions::default()
+        },
+    )
+    .expect("online plan");
+    let pid: i32 = session_a
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("backend pid")
+        .get(0);
+
+    let mut observed = std::collections::BTreeSet::new();
+    let mut validated_slow = false;
+    for batch in section_batches(&planned) {
+        if !batch.contains("VALIDATE CONSTRAINT \"t_a_slow\"") {
+            session_a
+                .batch_execute(&batch)
+                .await
+                .unwrap_or_else(|error| panic!("online batch failed: {error}\n{batch}"));
+            continue;
+        }
+        validated_slow = true;
+        let runner = std::sync::Arc::clone(&session_a);
+        let task = tokio::spawn(async move { runner.batch_execute(&batch).await });
+        while !task.is_finished() {
+            let rows = session_b
+                .query(
+                    "SELECT mode FROM pg_locks \
+                     WHERE pid = $1 AND granted AND relation = 'public.t'::regclass",
+                    &[&pid],
+                )
+                .await
+                .expect("reading pg_locks");
+            for row in rows {
+                observed.insert(row.get::<_, String>(0));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        task.await
+            .expect("validate task")
+            .expect("VALIDATE CONSTRAINT failed");
+    }
+    assert!(validated_slow, "the plan has no VALIDATE for t_a_slow");
+    println!("locks held on t during VALIDATE: {observed:?}");
+    assert!(
+        observed.contains("ShareUpdateExclusiveLock"),
+        "the poll never saw the validation running: {observed:?}"
+    );
+    assert!(
+        !observed.contains("AccessExclusiveLock") && !observed.contains("ShareRowExclusiveLock"),
+        "VALIDATE ran under ADD CONSTRAINT's lock: {observed:?}"
+    );
+
+    let mut live = introspect(&session_a).await.expect("introspecting");
+    let mut expected = to_model;
+    normalize_for_comparison(&mut live);
+    normalize_for_comparison(&mut expected);
+    common::assert_equivalent(&live, &expected, "online plan applied live");
+
+    drop(session_b);
+    driver_b.abort();
+    drop(session_a);
+    driver_a.abort();
+    drop_database(&admin, &database).await;
+    admin_driver.abort();
+}

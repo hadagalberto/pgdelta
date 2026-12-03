@@ -114,11 +114,19 @@ struct DiffArgs {
     /// SQL.
     #[arg(long)]
     json: bool,
-    /// Rewrite risky steps into online-safe sequences (NOT VALID →
-    /// VALIDATE → SET NOT NULL, FK NOT VALID → VALIDATE, CREATE INDEX
-    /// CONCURRENTLY outside a transaction).
+    /// Rewrite risky steps into online-safe phases: constraints are added
+    /// NOT VALID and committed, each VALIDATE runs in its own transaction,
+    /// SET NOT NULL follows a validated check, and CREATE INDEX runs
+    /// CONCURRENTLY outside a transaction. Implies `--lock-timeout 5s`.
     #[arg(long)]
     online: bool,
+    /// `lock_timeout` set at the start of every block (`SET LOCAL` in a
+    /// transaction), e.g. `5s` or `500ms`. Default with `--online`: 5s.
+    #[arg(long, value_name = "DURATION", value_parser = pgdelta_core::plan::parse_timeout)]
+    lock_timeout: Option<String>,
+    /// `statement_timeout` set at the start of every block, e.g. `15min`.
+    #[arg(long, value_name = "DURATION", value_parser = pgdelta_core::plan::parse_timeout)]
+    statement_timeout: Option<String>,
     /// Opt-in rename hint, e.g. `--rename table.old=new` or
     /// `--rename column.users.email=contact`. May be repeated.
     #[arg(long = "rename", value_name = "HINT")]
@@ -174,6 +182,8 @@ fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
     let options = PlanOptions {
         online: args.online,
         renames,
+        lock_timeout: args.lock_timeout.clone(),
+        statement_timeout: args.statement_timeout.clone(),
     };
 
     let from = load_catalog_with_shadow(&from_spec, args.shadow.as_deref())

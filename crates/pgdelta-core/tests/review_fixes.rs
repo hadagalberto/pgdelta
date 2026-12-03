@@ -31,6 +31,7 @@ fn online_statements(from_sql: &str, to_sql: &str) -> Vec<String> {
         &PlanOptions {
             online: true,
             renames: Vec::new(),
+            ..PlanOptions::default()
         },
     )
     .expect("planning online")

@@ -72,8 +72,11 @@ pub struct PlanSection {
 /// The migration plan.
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// All sections, transactional first.
+    /// All sections, in execution order.
     pub sections: Vec<PlanSection>,
+    /// `lock_timeout` / `statement_timeout` set at the start of every
+    /// section (`--lock-timeout`, `--statement-timeout`, `--online`).
+    pub timeouts: Timeouts,
     /// Description of the source (`--from`).
     pub from_desc: String,
     /// Description of the target (`--to`).
@@ -219,13 +222,74 @@ mod rank {
     pub(crate) const CREATE_INDEX_CONCURRENTLY: u32 = 180;
 }
 
-/// Options controlling planning (`--online` and `--rename`).
+/// Options controlling planning (`--online`, `--rename`, timeouts).
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
     /// Rewrite the plan into online-safe statement sequences.
     pub online: bool,
     /// Opt-in rename hints. Never guessed by the planner itself.
     pub renames: Vec<RenameHint>,
+    /// `lock_timeout` for every section. With `--online` and no explicit
+    /// value, [`DEFAULT_ONLINE_LOCK_TIMEOUT`] is used.
+    pub lock_timeout: Option<String>,
+    /// `statement_timeout` for every section.
+    pub statement_timeout: Option<String>,
+}
+
+/// `lock_timeout` used by `--online` when `--lock-timeout` is not given.
+/// A DDL statement waiting for its lock blocks every later query on the
+/// table, so an online plan gives up quickly instead (pg-schema-diff sets a
+/// per-statement lock timeout for the same reason).
+pub const DEFAULT_ONLINE_LOCK_TIMEOUT: &str = "5s";
+
+/// Session timeouts rendered at the start of every section: `SET LOCAL`
+/// inside a transaction block, `SET` before non-transactional statements
+/// (PostgreSQL docs, SET: `SET LOCAL` lasts until the end of the current
+/// transaction).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Timeouts {
+    /// `lock_timeout` value, for example `5s`.
+    pub lock_timeout: Option<String>,
+    /// `statement_timeout` value, for example `15min`.
+    pub statement_timeout: Option<String>,
+}
+
+impl Timeouts {
+    fn statements(&self, local: bool) -> Vec<String> {
+        let set = if local { "SET LOCAL" } else { "SET" };
+        let mut out = Vec::new();
+        if let Some(value) = &self.lock_timeout {
+            out.push(format!("{set} lock_timeout = '{value}';"));
+        }
+        if let Some(value) = &self.statement_timeout {
+            out.push(format!("{set} statement_timeout = '{value}';"));
+        }
+        out
+    }
+}
+
+/// Checks a `--lock-timeout` / `--statement-timeout` value: a non-negative
+/// integer with an optional time unit (PostgreSQL docs, "Parameter Names
+/// and Values": `us`, `ms`, `s`, `min`, `h`, `d`; no unit means
+/// milliseconds). The value is rendered inside a quoted literal, so
+/// anything else is rejected rather than escaped.
+///
+/// # Errors
+///
+/// Returns a message naming the accepted form.
+pub fn parse_timeout(value: &str) -> std::result::Result<String, String> {
+    let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &value[digits.len()..];
+    if !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && matches!(unit, "" | "us" | "ms" | "s" | "min" | "h" | "d")
+    {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "invalid timeout {value:?}: use a whole number with an optional unit (us, ms, s, min, h, d), for example 5s"
+        ))
+    }
 }
 
 /// Plans a migration with explicit options.
@@ -246,6 +310,14 @@ pub fn plan_with_options(
     if options.online {
         crate::safety::rewrite_online(&mut planned, from, to);
     }
+    planned.timeouts = Timeouts {
+        lock_timeout: options.lock_timeout.clone().or_else(|| {
+            options
+                .online
+                .then(|| DEFAULT_ONLINE_LOCK_TIMEOUT.to_owned())
+        }),
+        statement_timeout: options.statement_timeout.clone(),
+    };
     crate::safety::analyze_plan(&mut planned, &renamed_from, to);
     Ok(planned)
 }
@@ -1205,12 +1277,13 @@ fn plan_impl(
     }
     Ok(Plan {
         sections,
+        timeouts: Timeouts::default(),
         from_desc: from_desc.to_owned(),
         to_desc: to_desc.to_owned(),
     })
 }
 
-fn is_enum_add_value(statement: &PlanStatement) -> bool {
+pub(crate) fn is_enum_add_value(statement: &PlanStatement) -> bool {
     statement.sql.starts_with("ALTER TYPE ") && statement.sql.contains(" ADD VALUE ")
 }
 
@@ -1805,6 +1878,13 @@ pub fn render_sql(plan: &Plan) -> String {
                 out.push('\n');
             }
             out.push_str("BEGIN;\n\n");
+            for setting in plan.timeouts.statements(true) {
+                out.push_str(&setting);
+                out.push('\n');
+            }
+            if plan.timeouts != Timeouts::default() {
+                out.push('\n');
+            }
             for statement in &section.statements {
                 out.push_str(&statement.sql);
                 out.push_str("\n\n");
@@ -1814,6 +1894,13 @@ pub fn render_sql(plan: &Plan) -> String {
             out.push_str(
                 "\n-- Non-transactional section (cannot run inside a transaction block):\n\n",
             );
+            for setting in plan.timeouts.statements(false) {
+                out.push_str(&setting);
+                out.push('\n');
+            }
+            if plan.timeouts != Timeouts::default() {
+                out.push('\n');
+            }
             for statement in &section.statements {
                 out.push_str(&statement.sql);
                 out.push_str("\n\n");
@@ -1860,6 +1947,7 @@ pub fn render_json(plan: &Plan) -> Result<Value> {
             .collect();
         sections.push(serde_json::json!({
             "transactional": section.transactional,
+            "settings": plan.timeouts.statements(section.transactional),
             "statements": statements,
         }));
     }
