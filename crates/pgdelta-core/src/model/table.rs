@@ -196,7 +196,7 @@ impl ColumnStorage {
 
 /// A stored generated column.
 ///
-/// Only `STORED` generated columns are modelled in milestone 1: virtual
+/// Only `STORED` generated columns are modelled: virtual
 /// generated columns are new in PostgreSQL 18 and pgdelta's generated SQL
 /// targets PostgreSQL 13–18, so sources must spell `STORED` explicitly
 /// (PostgreSQL 13–17 require the keyword anyway; see `docs/parser.md`).

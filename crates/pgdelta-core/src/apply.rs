@@ -151,7 +151,7 @@ fn apply_statement(
         ParsedStatement::OwnerTo { kind, name } => {
             apply_owner_to(catalog, source, index, kind, name)
         }
-        // Milestone-2 object statements (types, sequences, views, routines,
+        // Object statements (types, sequences, views, routines,
         // triggers, policies, comments, grants and partitioning) are applied
         // by the dedicated module; old statements are all matched above.
         _ => crate::apply_objects::apply_statement(catalog, source, index, stmt),
@@ -1693,7 +1693,7 @@ fn apply_add_constraint(
 /// Applies `RENAME COLUMN`: updates plain references (constraint column
 /// lists, foreign-key referenced columns in other tables, index elements)
 /// and rejects the rename when an expression in the same table references
-/// the column (expression rewriting is a later milestone; rejecting is
+/// the column (pgdelta does not rewrite expressions; rejecting is
 /// the honest option — see `docs/parser.md`).
 fn apply_rename_column(
     catalog: &mut Catalog,
@@ -1734,8 +1734,7 @@ fn apply_rename_column(
                 index,
                 format!(
                     "renaming column {from:?} would require rewriting the generation \
-                         expression of column {:?}; expression rewriting is not modelled in \
-                         milestone 1 (see docs/parser.md)",
+                         expression of column {:?}; pgdelta does not model expression rewriting yet",
                     column.name
                 ),
                 "ALTER TABLE",
@@ -1751,8 +1750,7 @@ fn apply_rename_column(
                 index,
                 format!(
                     "renaming column {from:?} would require rewriting constraint \
-                         {:?}'s expression; expression rewriting is not modelled in milestone 1 \
-                         (see docs/parser.md)",
+                         {:?}'s expression; pgdelta does not model expression rewriting yet",
                     constraint.name
                 ),
                 "ALTER TABLE",
@@ -1775,8 +1773,7 @@ fn apply_rename_column(
                     index,
                     format!(
                         "renaming column {from:?} would require rewriting the \
-                             expression of index {:?}; expression rewriting is not modelled \
-                             in milestone 1 (see docs/parser.md)",
+                             expression of index {:?}; pgdelta does not model expression rewriting yet",
                         idx.name
                     ),
                     "ALTER TABLE",
@@ -1791,8 +1788,7 @@ fn apply_rename_column(
                 index,
                 format!(
                     "renaming column {from:?} would require rewriting the predicate of \
-                         index {:?}; expression rewriting is not modelled in milestone 1 \
-                         (see docs/parser.md)",
+                         index {:?}; pgdelta does not model expression rewriting yet",
                     idx.name
                 ),
                 "ALTER TABLE",

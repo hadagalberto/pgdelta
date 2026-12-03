@@ -348,3 +348,49 @@ fn invalid_storage_and_exclusion_vectors_are_rejected() {
         "NOT VALID is only allowed for CHECK and foreign-key constraints",
     );
 }
+
+/// Error messages describe what pgdelta does not model and point at the
+/// list in `docs/parser.md#unsupported`; they never mention internal
+/// development milestones (which say nothing to a user).
+#[test]
+fn no_milestone_wording_in_errors() {
+    for sql in [
+        "CREATE TEMPORARY TABLE t (a int);",
+        "CREATE UNLOGGED TABLE t (a int);",
+        "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) VIRTUAL);",
+        "CREATE TABLE t (a int); ALTER INDEX i SET TABLESPACE x;",
+        "CREATE TABLE t (a int); ALTER TABLE t CLUSTER ON i;",
+        "INSERT INTO t VALUES (1);",
+    ] {
+        let message = pgdelta_core::catalog_from_sql(sql, "x.sql")
+            .expect_err(sql)
+            .to_string();
+        assert!(
+            !message.to_ascii_lowercase().contains("milestone"),
+            "{sql}: {message}"
+        );
+        assert!(
+            message.contains("docs/parser.md#unsupported"),
+            "{sql}: {message}"
+        );
+    }
+    // The sources themselves: no message (or comment) may reintroduce the
+    // wording. Paths are relative to this crate's manifest directory.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut stack = vec![root.join("pgdelta-core/src"), root.join("pgdelta/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("reading a source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).expect("reading a source file");
+                assert!(
+                    !text.to_ascii_lowercase().contains("milestone"),
+                    "{} mentions a milestone",
+                    path.display()
+                );
+            }
+        }
+    }
+}

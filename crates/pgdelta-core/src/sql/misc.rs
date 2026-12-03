@@ -47,8 +47,7 @@ pub(crate) fn parse_create_schema(
         return Err(Error::unsupported(
             source,
             index,
-            "CREATE SCHEMA ... AUTHORIZATION and schema elements are not modelled in \
-             milestone 1 (ownership arrives with the grants milestone)",
+            "pgdelta does not model CREATE SCHEMA ... AUTHORIZATION or schema elements yet (ownership is not part of the model)",
             text,
         ));
     }
@@ -63,8 +62,7 @@ pub(crate) fn parse_create_schema(
 ///
 /// `VERSION` and `CASCADE` are accepted and ignored: the model records
 /// the extension's presence and schema, and version migration is managed
-/// by `ALTER EXTENSION UPDATE` (out of milestone-1 scope, documented in
-/// `docs/parser.md`).
+/// by `ALTER EXTENSION UPDATE` (not modelled; see `docs/parser.md#unsupported`).
 pub(crate) fn parse_create_extension(
     source: &str,
     index: usize,
@@ -264,7 +262,7 @@ pub(crate) fn parse_drop_table(
 
 /// Handles statements sqlparser parses well and that either configure no
 /// catalog state (session statements — accepted and ignored, per the
-/// policy documented in `docs/parser.md`) or are out of milestone-1 scope
+/// policy documented in `docs/parser.md`) or are not modelled
 /// (rejected with explicit messages).
 pub(crate) fn parse_misc(
     source: &str,
@@ -287,11 +285,7 @@ pub(crate) fn parse_misc(
             Err(Error::unsupported(
                 source,
                 index,
-                format!(
-                    "{kind} statements are not part of pgdelta's catalog model in milestone 1 \
-                     (views, sequences, types, functions, triggers, policies, grants and \
-                     comments are later milestones; see docs/parser.md)"
-                ),
+                format!("pgdelta does not model {kind} statements yet"),
                 text,
             ))
         }

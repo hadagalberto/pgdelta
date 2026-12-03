@@ -1,6 +1,6 @@
 //! pgdelta-core: PostgreSQL schema model, SQL sources, diff and migration planning.
 //!
-//! This crate implements the milestone-1 scope of the `pgdelta` SPEC:
+//! This crate implements the `pgdelta` SPEC:
 //!
 //! * a normalised in-memory catalog model ([`Catalog`]) shared by all sources;
 //! * SQL-file and SQL-directory sources that are applied to the catalog model

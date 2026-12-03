@@ -1,4 +1,4 @@
-# SQL parser decision and normalisation rules (milestone 1)
+# SQL parser decision and normalisation rules
 
 ## Decision: `sqlparser-rs`, not `pg_query`
 
@@ -140,17 +140,48 @@ in `crates/pgdelta-core/src/naming.rs` with `REL_18_STABLE` GitHub URLs.
 * `NOT VALID` → valid is planned as `VALIDATE CONSTRAINT` rather than a
   drop/recreate (`ALTER TABLE`, `VALIDATE CONSTRAINT`).
 
-## Deliberate milestone-1 limits
+## Unsupported
 
-These were absent from the milestone-1 model and **rejected with a
-source-located error** rather than silently ignored: partitioned tables,
-views/materialized views, functions/procedures, triggers, policies/RLS,
-grants, comments, enum/composite/domain/range types and standalone
-sequences. Extension `VERSION` and `CASCADE` clauses parse but are not
-modelled (version state is managed with `ALTER EXTENSION UPDATE`).
+Every "unsupported statement" error points here. These forms are rejected
+with a source-located error instead of being silently ignored, because
+ignoring them would make the generated migration wrong:
 
-Renames are never guessed: a rename diffs as a drop plus a create until the
-opt-in `--rename` hints from the SPEC are implemented in a later milestone.
+* **Tables:** temporary and `UNLOGGED` tables, typed tables (`OF type`),
+  table inheritance (`INHERITS`, `NO INHERIT` on `NOT NULL`/`CHECK`).
+* **Columns:** `VIRTUAL` generated columns (PostgreSQL 18; use `STORED`);
+  the identity options `SEQUENCE NAME`, `AS`, `OWNED BY`, `LOGGED` and
+  `UNLOGGED`; `SET NO MINVALUE` / `SET NO MAXVALUE` on an identity column
+  (use an explicit value).
+* **Constraints:** PostgreSQL 18 `ENFORCED`/`NOT ENFORCED`, table-level
+  `NOT NULL` constraints, `WITHOUT OVERLAPS` keys and `PERIOD` foreign keys;
+  `INCLUDE`/`WITH`/`USING INDEX TABLESPACE` on primary-key, unique and
+  exclusion constraints.
+* **Indexes:** `CREATE INDEX ON ONLY` and `ALTER INDEX` forms other than
+  `RENAME TO`.
+* **`ALTER TABLE` actions** that change state outside the model (for
+  example `SET STATISTICS`, `CLUSTER ON`, `INHERIT`, `SET TABLESPACE`).
+* **Schemas:** `CREATE SCHEMA ... AUTHORIZATION` and schema elements.
+* **Renames that need expression rewriting:** renaming a column that a
+  generated column, `CHECK` constraint, index expression or index predicate
+  references.
+* Publication membership, base and shell types, role-membership grants,
+  `GRANT ... ALL ... IN SCHEMA`, column-level grants, transition relations
+  in triggers and extension ownership (see "Still out of scope" below).
+* Any other statement kind that is not schema DDL (for example DML).
+
+Accepted and ignored, because they do not describe the schema:
+
+* session statements (`SET`, `RESET`, `SHOW`, `BEGIN`, `COMMIT`, `LOCK`);
+* what `pg_dump --schema-only` adds around the DDL: psql meta-commands
+  such as `\restrict` / `\unrestrict` (pg_dump 17.6+ and 18),
+  `SELECT pg_catalog.set_config(...)`, `SELECT pg_catalog.setval(...)`
+  and `ALTER ... OWNER TO` (ownership is not modelled; the object must
+  still exist);
+* extension `VERSION` and `CASCADE` clauses (version state is managed with
+  `ALTER EXTENSION UPDATE`).
+
+Renames are never guessed: a rename diffs as a drop plus a create unless an
+explicit `--rename` hint is given.
 
 ## Milestone 2: extended object coverage
 

@@ -1,8 +1,8 @@
-//! Parsers for the milestone-2 object kinds: sequences, views, routines,
+//! Parsers for the object kinds beyond tables and indexes: sequences, views, routines,
 //! triggers, RLS policies, comments, grants and partitioning.
 //!
 //! All grammar rules are cited from the PostgreSQL 18 stable
-//! documentation, fetched with web tools during this milestone:
+//! documentation, fetched with web tools:
 //!
 //! * sequences — <https://www.postgresql.org/docs/18/sql-createsequence.html>
 //! * views — <https://www.postgresql.org/docs/18/sql-createview.html>,

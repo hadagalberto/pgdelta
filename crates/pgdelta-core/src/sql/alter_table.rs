@@ -221,7 +221,7 @@ pub(crate) fn parse_alter_table(
 ) -> Result<ParsedStatement> {
     let if_exists = cursor.eat_words2("IF", "EXISTS");
     // ONLY (and the trailing *) only matter for inheritance/partition
-    // recursion, which milestone 1 does not model; both are no-ops on
+    // recursion, which pgdelta does not model; both are no-ops on
     // plain tables and are accepted and ignored.
     cursor.eat_word("ONLY");
     let Some(mut name) = cursor.parse_object_name() else {
@@ -481,9 +481,7 @@ fn parse_action(
         source,
         index,
         format!(
-            "ALTER TABLE action {:?} is not modelled in milestone 1 (storage, \
-             statistics, triggers, policies, inheritance, partitioning and ownership are \
-             later milestones; see docs/parser.md)",
+            "pgdelta does not model ALTER TABLE action {:?} yet",
             head.join(" ")
         ),
         text,
@@ -774,7 +772,7 @@ fn parse_alter_column(
             return Err(Error::unsupported(
                 source,
                 index,
-                "SET NO MINVALUE on an identity column is not modelled in milestone 1: \
+                "pgdelta does not model SET NO MINVALUE on an identity column yet: \
                  NO MINVALUE selects a type-dependent default that pgdelta must know \
                  statically; use SET MINVALUE <value> instead",
                 text,
@@ -798,7 +796,7 @@ fn parse_alter_column(
             return Err(Error::unsupported(
                 source,
                 index,
-                "SET NO MAXVALUE on an identity column is not modelled in milestone 1: \
+                "pgdelta does not model SET NO MAXVALUE on an identity column yet: \
                  NO MAXVALUE selects a type-dependent default that pgdelta must know \
                  statically; use SET MAXVALUE <value> instead",
                 text,

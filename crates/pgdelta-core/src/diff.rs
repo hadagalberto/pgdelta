@@ -2,7 +2,7 @@
 //! planner renders.
 //!
 //! Renames are **not** detected: per the SPEC, rename detection is an
-//! opt-in hint (`--rename table.a=b`) in a later milestone, never guessed
+//! opt-in hint (`--rename table.a=b`) never guessed
 //! silently. A renamed object therefore diffs as a drop plus a create —
 //! the honest, explicit output.
 //!
@@ -71,7 +71,7 @@ pub(crate) enum Change {
         /// Index name.
         name: String,
     },
-    // ---- Milestone 2 object changes ------------------------------------
+    // ---- Types, sequences, views, routines, triggers, policies --------
     /// A user-defined type exists only in the target.
     CreateType {
         /// The new type.
@@ -531,7 +531,7 @@ fn index_definition_eq(a: &Index, b: &Index) -> bool {
     a == b
 }
 
-/// Diffs the milestone-2 object collections.
+/// Diffs the object collections other than schemas, extensions, tables and indexes.
 fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
     // Tables whose column type/collation changed. A view reading such a
     // table caches the column's type in its stored target list, so it must

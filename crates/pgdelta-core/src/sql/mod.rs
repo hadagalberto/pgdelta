@@ -136,7 +136,7 @@ pub(crate) enum ParsedStatement {
     ///
     /// `CONCURRENTLY` is accepted and ignored at parse time: the planner
     /// always emits plain (transactional) `DROP INDEX`, which takes only a
-    /// brief lock; the online mode of a later milestone may flip this.
+    /// brief lock; drops are never made concurrent.
     DropIndex {
         /// Index name parts, one per index.
         names: Vec<Vec<String>>,
@@ -167,7 +167,7 @@ pub(crate) enum ParsedStatement {
         name: Vec<String>,
     },
 
-    // ---- Milestone 2 object kinds -------------------------------------
+    // ---- Types, sequences, views, routines, triggers, policies --------
     /// `CREATE TYPE` / `CREATE DOMAIN` (a domain is a [`PgType`] variant).
     CreateType {
         /// The new type, ready for the catalog.
@@ -759,8 +759,7 @@ fn parse_alter(
 /// `MAXVALUE`/`NO MAXVALUE`, `START [WITH]`, `CACHE`, `[NO] CYCLE`. The
 /// identity-specific `SEQUENCE NAME`, `AS`, `OWNED BY`, `LOGGED` and
 /// `UNLOGGED` options are rejected with a clear message: `SEQUENCE NAME`
-/// and persistence are sequence-object concerns, modelled with sequences
-/// in a later milestone (see `docs/parser.md`).
+/// and persistence are sequence-object concerns, not modelled on identity columns (see `docs/parser.md#unsupported`).
 pub(crate) fn parse_sequence_options_paren(
     source: &str,
     index: usize,
@@ -841,9 +840,7 @@ pub(crate) fn parse_sequence_options_paren(
             return Err(Error::unsupported(
                 source,
                 index,
-                "SEQUENCE NAME / AS / OWNED BY / LOGGED / UNLOGGED identity options are not \
-                 modelled in milestone 1 (they configure the backing sequence object; see \
-                 docs/parser.md)",
+                "pgdelta does not model the SEQUENCE NAME / AS / OWNED BY / LOGGED / UNLOGGED identity options yet (they configure the backing sequence object)",
                 text,
             ));
         } else {

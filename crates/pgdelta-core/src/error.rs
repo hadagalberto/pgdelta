@@ -21,10 +21,10 @@ pub enum Error {
         statement: String,
     },
 
-    /// The statement parses, but is not something pgdelta models in this
-    /// milestone.
+    /// The statement parses, but is not something pgdelta models. The
+    /// message points at the list in `docs/parser.md#unsupported`.
     #[error(
-        "unsupported statement in {origin} (statement {index}): {message}\n  statement: {statement}"
+        "unsupported statement in {origin} (statement {index}): {message}; see docs/parser.md#unsupported\n  statement: {statement}"
     )]
     Unsupported {
         /// Name of the source.

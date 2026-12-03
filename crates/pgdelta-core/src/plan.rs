@@ -1872,7 +1872,7 @@ pub fn render_json(plan: &Plan) -> Result<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering helpers for milestone-2 object kinds.
+// Rendering helpers for types, sequences, views, routines, triggers, policies, comments and grants.
 // ---------------------------------------------------------------------------
 
 /// True when `ALTER COLUMN ... TYPE` from `from` to `to` needs an explicit

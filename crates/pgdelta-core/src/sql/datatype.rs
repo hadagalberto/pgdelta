@@ -15,7 +15,7 @@
 //! `Custom(ObjectName, ...)`; those are folded (unquoted parts to lower
 //! case, quoted parts preserved), qualified as written, and keep their
 //! array suffixes. `serial`-family pseudo-types are rejected: they imply a
-//! sequence object, which is modelled in a later milestone — identity
+//! sequence object, which pgdelta models separately — identity
 //! columns are the portable replacement.
 
 use sqlparser::ast::{
@@ -269,7 +269,7 @@ fn alias(name: &str) -> Option<String> {
 }
 
 /// True when the canonical string is a `serial`-family pseudo-type; these
-/// imply a sequence object, which the model does not cover in milestone 1.
+/// imply a sequence object, which the model does not cover.
 pub(crate) fn is_serial_family(canonical: &str) -> bool {
     serial_base_type(canonical).is_some()
 }

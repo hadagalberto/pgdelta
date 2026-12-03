@@ -3,7 +3,7 @@
 //! Follows the synopsis in the PostgreSQL 18 documentation, `CREATE TABLE`
 //! (<https://www.postgresql.org/docs/18/sql-createtable.html)>: column
 //! definitions with their `column_constraint`s and table constraints.
-//! Milestone-1 scope covers plain permanent tables; the parser rejects
+//! pgdelta models plain permanent tables; the parser rejects
 //! `TEMPORARY`/`UNLOGGED` persistence, partitioning, `LIKE`, typed tables
 //! and inheritance with explicit messages (tracked in `docs/parser.md`).
 
@@ -84,7 +84,7 @@ pub(crate) fn parse_create(
         return Err(Error::unsupported(
             source,
             index,
-            "temporary tables are not modelled in milestone 1 (declarative schema sources \
+            "pgdelta does not model temporary tables (declarative schema sources \
              describe persistent database state)",
             text,
         ));
@@ -93,8 +93,7 @@ pub(crate) fn parse_create(
         return Err(Error::unsupported(
             source,
             index,
-            "UNLOGGED tables are not modelled in milestone 1 (persistence differences are \
-             tracked with the storage milestone; see docs/parser.md)",
+            "pgdelta does not model UNLOGGED tables yet",
             text,
         ));
     }
@@ -118,7 +117,7 @@ pub(crate) fn parse_create(
         return Err(Error::unsupported(
             source,
             index,
-            "typed tables (OF type_name) are not modelled in milestone 1",
+            "pgdelta does not model typed tables (OF type_name) yet",
             text,
         ));
     }
@@ -380,7 +379,7 @@ fn parse_column_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "NOT NULL NO INHERIT requires inheritance modelling (out of milestone-1 scope)",
+                "pgdelta does not model NOT NULL NO INHERIT yet (it needs table inheritance)",
                 text,
             ));
         }
@@ -449,8 +448,7 @@ fn parse_column_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "VIRTUAL generated columns are new in PostgreSQL 18 and not modelled in \
-                 milestone 1; use STORED (supported by PostgreSQL 13+)",
+                "pgdelta does not model VIRTUAL generated columns (PostgreSQL 18) yet; use STORED (supported by PostgreSQL 13+)",
                 text,
             ));
         }
@@ -518,7 +516,7 @@ fn parse_column_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "CHECK ... NO INHERIT requires inheritance modelling (out of milestone-1 scope)",
+                "pgdelta does not model CHECK ... NO INHERIT yet (it needs table inheritance)",
                 text,
             ));
         }
@@ -579,7 +577,7 @@ fn parse_column_constraint(
         return Err(Error::unsupported(
             source,
             index,
-            "ENFORCED/NOT ENFORCED constraints (PostgreSQL 18) are not modelled in milestone 1",
+            "pgdelta does not model ENFORCED/NOT ENFORCED constraints (PostgreSQL 18) yet",
             text,
         ));
     }
@@ -751,8 +749,7 @@ pub(crate) fn parse_table_constraint(
         return Err(Error::unsupported(
             source,
             index,
-            "table-level NOT NULL constraints are new in PostgreSQL 18 and not modelled in \
-             milestone 1 (use column-level NOT NULL)",
+            "pgdelta does not model table-level NOT NULL constraints (PostgreSQL 18) yet; use column-level NOT NULL",
             text,
         ));
     }
@@ -818,7 +815,7 @@ pub(crate) fn parse_table_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "WITHOUT OVERLAPS temporal keys (PostgreSQL 18) are not modelled in milestone 1",
+                "pgdelta does not model WITHOUT OVERLAPS temporal keys (PostgreSQL 18) yet",
                 text,
             ));
         }
@@ -848,7 +845,7 @@ pub(crate) fn parse_table_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "CHECK ... NO INHERIT requires inheritance modelling (out of milestone-1 scope)",
+                "pgdelta does not model CHECK ... NO INHERIT yet (it needs table inheritance)",
                 text,
             ));
         }
@@ -875,7 +872,7 @@ pub(crate) fn parse_table_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "PERIOD foreign keys (PostgreSQL 18) are not modelled in milestone 1",
+                "pgdelta does not model PERIOD foreign keys (PostgreSQL 18) yet",
                 text,
             ));
         }
@@ -892,7 +889,7 @@ pub(crate) fn parse_table_constraint(
             return Err(Error::unsupported(
                 source,
                 index,
-                "PERIOD foreign keys (PostgreSQL 18) are not modelled in milestone 1",
+                "pgdelta does not model PERIOD foreign keys (PostgreSQL 18) yet",
                 text,
             ));
         }
@@ -915,7 +912,7 @@ pub(crate) fn parse_table_constraint(
 
 /// Rejects `INCLUDE`/`WITH`/`USING INDEX TABLESPACE` on `PRIMARY KEY` /
 /// `UNIQUE` constraints (the `index_parameters` of the PostgreSQL synopsis).
-/// They shape the constraint's backing index; milestone 1 models the
+/// They shape the constraint's backing index; pgdelta models the
 /// constraint itself (the index is implied), so these are documented
 /// unsupported.
 fn reject_index_parameters(
@@ -930,9 +927,7 @@ fn reject_index_parameters(
             source,
             index,
             format!(
-                "{what} constraint index parameters (INCLUDE/WITH/USING INDEX TABLESPACE) \
-                 are not modelled in milestone 1 (the backing index is implied by the \
-                 constraint; see docs/parser.md)"
+                "pgdelta does not model {what} constraint index parameters (INCLUDE/WITH/USING INDEX TABLESPACE) yet; the backing index is implied by the constraint"
             ),
             text,
         ));

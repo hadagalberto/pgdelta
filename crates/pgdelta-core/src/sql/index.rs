@@ -53,8 +53,7 @@ pub(crate) fn parse_create_index(
         return Err(Error::unsupported(
             source,
             index,
-            "CREATE INDEX ON ONLY (partitioned parents, no recursion) is not modelled in \
-             milestone 1; partitioning is a later milestone",
+            "pgdelta does not model CREATE INDEX ON ONLY (partitioned parents without recursion) yet",
             text,
         ));
     }
@@ -358,8 +357,7 @@ fn parse_index_elem(
 /// [RESTRICT|CASCADE]`.
 ///
 /// `CONCURRENTLY` is accepted and ignored: the planner always emits plain
-/// (transactional) `DROP INDEX`, which takes only a brief lock; flipping
-/// drops to concurrent is part of the online mode in a later milestone.
+/// (transactional) `DROP INDEX`, which takes only a brief lock; drops are never made concurrent.
 pub(crate) fn parse_drop_index(
     source: &str,
     index: usize,
@@ -392,8 +390,7 @@ pub(crate) fn parse_drop_index(
     Ok(ParsedStatement::DropIndex { names, if_exists })
 }
 
-/// Parses `ALTER INDEX [IF EXISTS] name RENAME TO new_name` (the only
-/// index alteration that changes modelled state in milestone 1).
+/// Parses `ALTER INDEX [IF EXISTS] name RENAME TO new_name` (the only index alteration that changes modelled state).
 pub(crate) fn parse_alter_index(
     source: &str,
     index: usize,
@@ -409,8 +406,7 @@ pub(crate) fn parse_alter_index(
         return Err(Error::unsupported(
             source,
             index,
-            "only ALTER INDEX ... RENAME TO is modelled in milestone 1 (ALTER INDEX SET \
-             TABLESPACE / ATTACH PARTITION / alters are later milestones)",
+            "pgdelta does not model ALTER INDEX forms other than RENAME TO yet (SET TABLESPACE, ATTACH PARTITION, SET (...))",
             text,
         ));
     }

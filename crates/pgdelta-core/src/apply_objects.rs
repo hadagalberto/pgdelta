@@ -1,4 +1,4 @@
-//! Applies milestone-2 DDL statements to the normalised catalog.
+//! Applies type, sequence, view, routine, trigger, policy, comment, grant and partition DDL statements to the normalised catalog.
 //!
 //! Every rule mirrors PostgreSQL semantics documented in the statements'
 //! pages (cited in `sql/types.rs` and `sql/objects.rs`). Names are resolved
@@ -113,7 +113,7 @@ fn drop_comments_for(catalog: &mut Catalog, prefix: &str) {
         .retain(|(object, _), _| !object.name.starts_with(prefix));
 }
 
-/// Applies a parsed milestone-2 statement.
+/// Applies a parsed object statement.
 pub(crate) fn apply_statement(
     catalog: &mut Catalog,
     source: &str,
