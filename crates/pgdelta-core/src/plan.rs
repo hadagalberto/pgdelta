@@ -257,7 +257,7 @@ pub struct Timeouts {
 }
 
 impl Timeouts {
-    fn statements(&self, local: bool) -> Vec<String> {
+    pub(crate) fn statements(&self, local: bool) -> Vec<String> {
         let set = if local { "SET LOCAL" } else { "SET" };
         let mut out = Vec::new();
         if let Some(value) = &self.lock_timeout {

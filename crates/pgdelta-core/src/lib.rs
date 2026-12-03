@@ -19,6 +19,7 @@ pub mod connection;
 pub mod dep;
 pub mod diff;
 pub mod error;
+pub mod execute;
 pub mod introspect;
 pub mod model;
 pub mod naming;
@@ -29,6 +30,7 @@ pub mod source;
 pub mod sql;
 
 pub use error::{Error, Result};
+pub use execute::{Executed, execute_plan, execute_plan_blocking};
 pub use introspect::{catalog_from_url, catalog_from_url_blocking, connect, introspect};
 pub use model::{
     ArgMode, Catalog, CheckOption, Column, CompositeAttribute, Constraint, ConstraintKind,

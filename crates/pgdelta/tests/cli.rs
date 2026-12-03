@@ -260,3 +260,20 @@ fn schema_filter_limits_the_plan() {
     let json: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(json["schemas"], serde_json::json!(["other"]));
 }
+
+// Item 10c: `apply` migrates the `--from` database, so a SQL file there is
+// refused before anything is planned or connected.
+#[test]
+fn apply_requires_a_live_from_database() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("schema.sql");
+    std::fs::write(&file, "CREATE TABLE t (id int);").unwrap();
+    let path = file.to_string_lossy();
+    let output = run(&["apply", "--from", &path, "--to", &path]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("--from must be a postgres:// URL"),
+        "{stderr}"
+    );
+}

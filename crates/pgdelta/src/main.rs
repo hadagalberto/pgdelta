@@ -31,6 +31,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Commands::Diff(diff) => run_diff(diff),
         Commands::Inspect(inspect) => run_inspect(inspect),
+        Commands::Apply(apply) => run_apply(apply),
         Commands::Lint(lint) => run_lint(lint),
     };
     match result {
@@ -111,14 +112,46 @@ enum Commands {
     Inspect(InspectArgs),
     /// Analyse a handwritten migration for destructive and locking hazards.
     Lint(LintArgs),
+    /// Plan the migration from the live `--from` database to `--to` and
+    /// execute it there, block by block, stopping at the first error.
+    Apply(ApplyArgs),
 }
 
 /// Arguments of `pgdelta diff`.
 #[derive(clap::Args)]
 struct DiffArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    /// Write the script to this file instead of stdout.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Print the plan as JSON (sections, statements, summary) instead of
+    /// SQL.
+    #[arg(long)]
+    json: bool,
+    /// Exit with code 2 instead of 0 when the plan contains hazards.
+    #[arg(long)]
+    fail_on_hazard: bool,
+}
+
+/// Arguments of `pgdelta apply`.
+#[derive(clap::Args)]
+struct ApplyArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    /// Execute even when the plan has destructive or locking hazards.
+    /// Without it, a plan with hazards is printed and nothing runs.
+    #[arg(long)]
+    allow_hazards: bool,
+}
+
+/// Planning arguments shared by `diff` and `apply`.
+#[derive(clap::Args)]
+struct PlanArgs {
     /// Source the migration starts from: a `.sql` file, a directory of
-    /// `.sql` files, or a `postgres://` URL. Read from `PGDELTA_FROM` when
-    /// omitted, which keeps a URL with a password out of `ps` output.
+    /// `.sql` files, or a `postgres://` URL (`apply`: the database to
+    /// migrate). Read from `PGDELTA_FROM` when omitted, which keeps a URL
+    /// with a password out of `ps` output.
     #[arg(long, env = "PGDELTA_FROM", hide_env_values = true)]
     from: String,
     /// Source the migration converges to: same forms as `--from`. Read
@@ -129,13 +162,6 @@ struct DiffArgs {
     /// the result instead of parsing them in-process.
     #[arg(long, value_name = "URL")]
     shadow: Option<String>,
-    /// Write the script to this file instead of stdout.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
-    /// Print the plan as JSON (sections, statements, summary) instead of
-    /// SQL.
-    #[arg(long)]
-    json: bool,
     /// Rewrite risky steps into online-safe phases: constraints are added
     /// NOT VALID and committed, each VALIDATE runs in its own transaction,
     /// SET NOT NULL follows a validated check, and CREATE INDEX runs
@@ -153,9 +179,6 @@ struct DiffArgs {
     /// `--rename column.users.email=contact`. May be repeated.
     #[arg(long = "rename", value_name = "HINT")]
     renames: Vec<String>,
-    /// Exit with code 2 instead of 0 when the plan contains hazards.
-    #[arg(long)]
-    fail_on_hazard: bool,
     /// Colour in the human summary on stderr.
     #[arg(long, value_enum, default_value = "auto")]
     color: ColorArg,
@@ -212,7 +235,9 @@ struct LintArgs {
     color: ColorArg,
 }
 
-fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
+/// Loads both sources and plans the migration (shared by `diff` and
+/// `apply`). Returns the plan and the parsed `--from` source.
+fn build_plan(args: &PlanArgs) -> Result<(pgdelta_core::Plan, SourceSpec), anyhow::Error> {
     let from_spec = SourceSpec::parse(&args.from)
         .with_context(|| format!("parsing --from {:?}", redact(&args.from)))?;
     let to_spec = SourceSpec::parse(&args.to)
@@ -245,6 +270,24 @@ fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
         &options,
     )
     .context("planning the migration")?;
+    Ok((planned, from_spec))
+}
+
+/// Prints the statement counts and the hazard report to stderr.
+fn report_plan(planned: &pgdelta_core::Plan, color: ColorArg) {
+    let summary = planned.summary();
+    report(&format!(
+        "{} statement(s): {} create, {} alter, {} drop\n",
+        summary.total, summary.creates, summary.alters, summary.drops
+    ));
+    report(&render_hazard_report(
+        &pgdelta_core::plan_hazard_lines(planned),
+        color.into(),
+    ));
+}
+
+fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
+    let (planned, _) = build_plan(&args.plan)?;
 
     // The script is written before the human summary, so a closed stderr
     // can never cost the user the output file (item 11).
@@ -259,15 +302,8 @@ fn run_diff(args: &DiffArgs) -> Result<ExitCode, anyhow::Error> {
         }
     }
 
+    report_plan(&planned, args.plan.color);
     let summary = planned.summary();
-    report(&format!(
-        "{} statement(s): {} create, {} alter, {} drop\n",
-        summary.total, summary.creates, summary.alters, summary.drops
-    ));
-    report(&render_hazard_report(
-        &pgdelta_core::plan_hazard_lines(&planned),
-        args.color.into(),
-    ));
     if planned.is_empty() {
         report("no changes: the schemas already converge\n");
         return Ok(ExitCode::SUCCESS);
@@ -286,6 +322,50 @@ fn write_output(args: &DiffArgs, bytes: &[u8]) -> Result<(), anyhow::Error> {
         write_stdout(bytes, "the migration script")?;
     }
     Ok(())
+}
+
+fn run_apply(args: &ApplyArgs) -> Result<ExitCode, anyhow::Error> {
+    // Refuse before connecting anywhere: `apply` migrates the `--from`
+    // database, so it must be a live one.
+    let Ok(SourceSpec::Postgres(url)) = SourceSpec::parse(&args.plan.from) else {
+        anyhow::bail!(
+            "apply migrates the --from database: --from must be a postgres:// URL, got {:?}",
+            redact(&args.plan.from)
+        );
+    };
+    let (planned, _) = build_plan(&args.plan)?;
+    report_plan(&planned, args.plan.color);
+    if planned.is_empty() {
+        report("no changes: the schemas already converge\n");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let hazards = planned.summary().hazards;
+    if hazards > 0 && !args.allow_hazards {
+        report(&format!(
+            "refusing to apply a plan with {hazards} hazard(s); review them (pgdelta diff) and \
+             pass --allow-hazards to run it anyway\n"
+        ));
+        return Ok(ExitCode::from(EXIT_HAZARD));
+    }
+    let started = std::time::Instant::now();
+    let executed = pgdelta_core::execute_plan_blocking(&url, &planned, |done| {
+        let first = done
+            .sql
+            .lines()
+            .find(|line| !line.trim_start().starts_with("--"))
+            .unwrap_or_default();
+        report(&format!(
+            "  ok {:>8.1} ms  {first}\n",
+            done.elapsed.as_secs_f64() * 1000.0
+        ));
+    })
+    .context("applying the plan (blocks committed before the failure stay applied)")?;
+    report(&format!(
+        "applied {} statement(s) in {:.1} s\n",
+        executed.len(),
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_inspect(args: &InspectArgs) -> Result<ExitCode, anyhow::Error> {

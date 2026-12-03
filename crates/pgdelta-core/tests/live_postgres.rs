@@ -959,3 +959,113 @@ async fn online_plan_never_holds_access_exclusive_during_validate() {
     drop_database(&admin, &database).await;
     admin_driver.abort();
 }
+
+/// Improvement item 10c: `pgdelta apply` runs the phased plan block by
+/// block and stops at the first error. Expected behaviour, from the
+/// PostgreSQL docs: `VALIDATE CONSTRAINT` fails while a row violates the
+/// check (ALTER TABLE, Notes), the block holding it is rolled back, and
+/// blocks committed before it stay applied (a COMMIT is durable).
+#[tokio::test]
+async fn apply_executes_phases_and_stops_on_error() {
+    let Some(base) = test_url() else {
+        return;
+    };
+    let (admin, admin_driver) = connect_test(&base).await;
+    let database = run_suffix("pgdelta_apply");
+    create_database(&admin, &database).await;
+    let url = with_database(&base, &database);
+    let (client, driver) = connect_test(&url).await;
+    let online = pgdelta_core::PlanOptions {
+        online: true,
+        ..pgdelta_core::PlanOptions::default()
+    };
+
+    // 1. A clean run converges and reports every statement once.
+    let from_sql = "CREATE TABLE t (id integer NOT NULL, a integer);\n";
+    let to_sql = "CREATE TABLE t (id integer NOT NULL, a integer, \
+                  CONSTRAINT t_id_positive CHECK (id > 0));\n\
+                  CREATE INDEX t_a_idx ON t (a);\n";
+    apply_sql(&client, from_sql, "apply: from").await;
+    apply_sql(
+        &client,
+        "INSERT INTO t VALUES (1, 1), (2, 2);",
+        "apply: rows",
+    )
+    .await;
+    let from_model = catalog_from_sql(from_sql, "from.sql").expect("from.sql");
+    let to_model = catalog_from_sql(to_sql, "to.sql").expect("to.sql");
+    let planned =
+        pgdelta_core::plan_with_options(&from_model, &to_model, "<from>", "<to>", &online)
+            .expect("online plan");
+    assert!(planned.sections.len() >= 3, "a phased plan: {planned:?}");
+    let mut seen = Vec::new();
+    let executed = pgdelta_core::execute_plan(&client, &planned, |done| {
+        seen.push(done.sql.clone());
+    })
+    .await
+    .expect("the clean plan applies");
+    let all: Vec<String> = planned.statements().iter().map(|s| s.sql.clone()).collect();
+    assert_eq!(seen, all);
+    assert_eq!(executed.len(), all.len());
+    let mut live = introspect(&client).await.expect("introspecting");
+    let mut expected = to_model.clone();
+    normalize_for_comparison(&mut live);
+    normalize_for_comparison(&mut expected);
+    common::assert_equivalent(&live, &expected, "apply: converged");
+
+    // 2. A violating row: ADD ... NOT VALID commits, VALIDATE fails, and
+    // the later CONCURRENTLY section never runs.
+    let next_sql = "CREATE TABLE t (id integer NOT NULL, a integer, \
+                    CONSTRAINT t_id_positive CHECK (id > 0), \
+                    CONSTRAINT t_a_small CHECK (a < 100));\n\
+                    CREATE INDEX t_a_idx ON t (a);\n\
+                    CREATE INDEX t_id_idx ON t (id);\n";
+    apply_sql(&client, "INSERT INTO t VALUES (3, 500);", "apply: bad row").await;
+    let next_model = catalog_from_sql(next_sql, "next.sql").expect("next.sql");
+    let planned =
+        pgdelta_core::plan_with_options(&to_model, &next_model, "<to>", "<next>", &online)
+            .expect("second plan");
+    let mut seen = Vec::new();
+    let error = pgdelta_core::execute_plan(&client, &planned, |done| {
+        seen.push(done.sql.clone());
+    })
+    .await
+    .expect_err("VALIDATE must fail on the violating row");
+    let message = error.to_string();
+    assert!(message.contains("VALIDATE CONSTRAINT"), "{message}");
+    assert!(
+        seen.iter()
+            .any(|sql| sql.contains("ADD CONSTRAINT \"t_a_small\"") && sql.contains("NOT VALID")),
+        "the first block ran: {seen:?}"
+    );
+    assert!(!seen.iter().any(|sql| sql.contains("t_id_idx")), "{seen:?}");
+    let state: Vec<(String, bool)> = client
+        .query(
+            "SELECT conname::text, convalidated FROM pg_constraint \
+             WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("reading constraints")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        state,
+        [
+            ("t_a_small".to_owned(), false),
+            ("t_id_positive".to_owned(), true)
+        ]
+    );
+    let index: Option<String> = client
+        .query_one("SELECT to_regclass('public.t_id_idx')::text", &[])
+        .await
+        .expect("looking up the index")
+        .get(0);
+    assert_eq!(index, None, "execution must stop at the failure");
+
+    drop(client);
+    driver.abort();
+    drop_database(&admin, &database).await;
+    admin_driver.abort();
+}
