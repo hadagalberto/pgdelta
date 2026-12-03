@@ -559,7 +559,9 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
         .views
         .iter()
         .filter(|(key, view)| {
-            to.views.get(key) != Some(*view)
+            to.views
+                .get(key)
+                .is_none_or(|target| !same_view_definition(view, target))
                 || view
                     .referenced_relations()
                     .iter()
@@ -1102,7 +1104,7 @@ fn diff_views(
             None => changes.push(Change::CreateView {
                 view: target.clone(),
             }),
-            Some(source) if source != target || recreate.contains(key) => {
+            Some(source) if !same_view_definition(source, target) || recreate.contains(key) => {
                 changes.push(Change::DropView {
                     schema: key.0.clone(),
                     name: key.1.clone(),
@@ -1406,4 +1408,19 @@ fn diff_constraint(
     adds.push(AlterChange::AddConstraint {
         constraint: to.clone(),
     });
+}
+
+/// Whether two views have the same definition. `WITH [NO] DATA` is left
+/// out: it only says whether `CREATE MATERIALIZED VIEW` fills the view,
+/// which is state rather than definition (`REFRESH MATERIALIZED VIEW`
+/// changes it), and `pg_dump --schema-only` writes `WITH NO DATA` for every
+/// materialized view (its data is a separate `REFRESH` entry), so counting
+/// it would recreate every populated materialized view.
+fn same_view_definition(a: &crate::model::View, b: &crate::model::View) -> bool {
+    if a.with_data == b.with_data {
+        return a == b;
+    }
+    let mut a = a.clone();
+    a.with_data = b.with_data;
+    a == *b
 }

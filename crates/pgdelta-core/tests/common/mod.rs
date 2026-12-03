@@ -377,9 +377,24 @@ pub fn assert_equivalent(actual: &Catalog, expected: &Catalog, context: &str) {
         expected.sequences.iter().collect::<Vec<_>>(),
         "{context}: sequences diverge"
     );
+    // Improvement item 3: `WITH [NO] DATA` is whether CREATE MATERIALIZED
+    // VIEW fills the view — state, not definition. The planner ignores it
+    // on purpose (`diff::same_view_definition`: pg_dump --schema-only writes
+    // WITH NO DATA for every materialized view), so the oracle does too.
+    let without_data_state = |catalog: &Catalog| {
+        catalog
+            .views
+            .iter()
+            .map(|(key, view)| {
+                let mut view = view.clone();
+                view.with_data = true;
+                (key.clone(), view)
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        actual.views.iter().collect::<Vec<_>>(),
-        expected.views.iter().collect::<Vec<_>>(),
+        without_data_state(actual),
+        without_data_state(expected),
         "{context}: views diverge"
     );
     assert_eq!(

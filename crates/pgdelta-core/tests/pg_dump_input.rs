@@ -78,6 +78,12 @@ fn deparsed_spellings_match_authored_ones() {
             "CREATE TABLE t (id bigint NOT NULL); ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME public.t_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1);",
             "CREATE TABLE t (id bigint GENERATED ALWAYS AS IDENTITY);",
         ),
+        // pg_dump --schema-only writes every materialized view WITH NO
+        // DATA; whether it is populated is state, not definition.
+        (
+            "CREATE TABLE t (a int); CREATE MATERIALIZED VIEW mv AS SELECT a FROM t WITH NO DATA;",
+            "CREATE TABLE t (a int); CREATE MATERIALIZED VIEW mv AS SELECT a FROM t;",
+        ),
         (
             "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public; COMMENT ON EXTENSION pg_trgm IS 'trigrams';",
             "CREATE EXTENSION pg_trgm;",
