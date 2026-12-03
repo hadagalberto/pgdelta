@@ -8,6 +8,11 @@ edition = "2024"
 authors = ["Hadagalberto Junior"]
 license = "MIT"
 repository = "https://github.com/hadagalberto/pgdelta"
+# Let chains (`if let ... && let ...`) need 1.88; the CI msrv job checks it.
+rust-version = "1.88"
+readme = "README.md"
+keywords = ["postgres", "migration", "schema", "diff", "ddl"]
+categories = ["database", "command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 missing_docs = "warn"

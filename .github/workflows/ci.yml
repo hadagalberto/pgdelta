@@ -51,6 +51,20 @@ jobs:
           PGDELTA_SKIP_LIVE_TESTS: '1'
         run: cargo test --workspace
 
+  msrv:
+    name: msrv (rust-version 1.88)
+    runs-on: ubuntu-latest
+    env:
+      # Older compilers do not know every lint named in [workspace.lints];
+      # warnings are checked by the quality job on stable.
+      RUSTFLAGS: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check --workspace --all-targets --locked
+
   integration-postgres:
     name: postgres ${{ matrix.postgres }}${{ matrix.tls && ' (TLS)' || '' }}
     runs-on: ubuntu-latest

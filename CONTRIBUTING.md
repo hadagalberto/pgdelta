@@ -55,7 +55,19 @@ and hazards on stderr.
 
 ## Adding a table-driven case
 
-Create `crates/pgdelta-core/tests/cases/<NN>_<name>/from.sql` and `to.sql`.
-Run the snapshot test once with `INSTA_UPDATE=always`, review the new `.snap`
-file under `tests/snapshots/`, and commit it. The convergence oracle runs
-automatically for every case.
+Create `crates/pgdelta-core/tests/cases/<NN>_<name>/from.sql` and `to.sql`,
+plus an `expected.sql` written by hand from the PostgreSQL documentation:
+`table_driven.rs` compares the rendered script with it verbatim. Never copy
+the expected text from pgdelta's own output. (Older cases still use insta
+snapshots under `tests/snapshots/`; review any change to them line by line.)
+The convergence oracle runs automatically for every case, offline and in the
+PostgreSQL 13–18 CI matrix.
+
+## Releases
+
+`.github/workflows/release.yml` builds `pgdelta` for
+`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`
+and `aarch64-apple-darwin`, plus a `SHA256SUMS` file, as workflow artifacts.
+It runs on a `v*` tag push or by hand (`workflow_dispatch`, a dry run). It
+never publishes: no GitHub release and no crates.io upload. A maintainer
+creates the release by hand from the artifacts of a tag run.
