@@ -3,7 +3,8 @@
 Um CLI + biblioteca Rust de binário único que compara dois esquemas
 PostgreSQL e gera um script de migração seguro e ordenado por dependências.
 As fontes podem ser arquivos `.sql`, diretórios de arquivos `.sql` ("esquema
-declarativo") ou bancos ao vivo `postgres://`, introspectados via `pg_catalog`
+declarativo") ou bancos ao vivo (uma URL `postgres://` ou uma string libpq
+`host=... dbname=...` no formato palavra-chave/valor), introspectados via `pg_catalog`
 (PostgreSQL 13–18). A opção `--shadow` aplica o SQL em um banco descartável e
 introspecta o resultado — o modo mais preciso, pois o próprio PostgreSQL
 valida e normaliza o DDL.
@@ -31,7 +32,8 @@ macOS (com `SHA256SUMS`) serão anexados a cada release do GitHub.
 
 * **Fontes**: arquivos `.sql`, diretórios de arquivos `.sql`, a saída de
   `pg_dump --schema-only` (linhas de sessão `SET`/`set_config`/`setval` e
-  `OWNER TO` são aceitas e ignoradas) e bancos ao vivo `postgres://`,
+  `OWNER TO` são aceitas e ignoradas) e bancos ao vivo (URLs `postgres://`
+  ou strings libpq palavra-chave/valor),
   introspectados via `pg_catalog` (PostgreSQL 13–18). `--shadow` deixa o
   próprio PostgreSQL validar e normalizar as fontes SQL.
 * **Objetos**: schemas, extensões, tabelas (colunas, defaults, identity,
@@ -120,6 +122,11 @@ pgdelta inspect crates/pgdelta-core/tests/fixtures/pg_dump_17_schema.sql
 PGDELTA_FROM=postgres://user:pass@host/db \
   pgdelta diff --to examples/basic/new.sql
 
+# Strings de conexão libpq palavra-chave/valor também funcionam (espaços em
+# volta do "=" são opcionais; use aspas em valores com espaços)
+PGDELTA_FROM="host=db.example port=5432 user=app dbname=app password='s3 cret'" \
+  pgdelta diff --to examples/basic/new.sql
+
 # Conexão criptografada que verifica o servidor contra uma CA privada
 pgdelta diff --to examples/basic/new.sql \
   --from 'postgres://user@host/db?sslmode=verify-full&sslrootcert=ca.pem'
@@ -173,7 +180,8 @@ pipes. `--color auto|always|never` controla ANSI (`auto` respeita
 ### `apply`
 
 `pgdelta apply` planeja exatamente como `diff`, com `--from` sendo o banco a
-migrar (precisa ser uma URL `postgres://`), e então executa os blocos em
+migrar (precisa ser uma URL `postgres://` ou uma string libpq
+palavra-chave/valor), e então executa os blocos em
 ordem. Antes, mostra as contagens de comandos e o relatório de perigos; um
 plano com perigos é recusado (código 2), a menos que `--allow-hazards` seja
 passado, então revise-o antes com `pgdelta diff`. Cada comando mostra seu tempo

@@ -9,6 +9,27 @@ All notable changes to this project are documented here. The format follows
 The items of the December 2026 review, with their tests, are listed in
 [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
 
+### Fixed (independent review follow-up)
+
+- A libpq keyword/value connection string (`host=... password=...`) was
+  treated as a file path, and the "neither a file nor a directory" error
+  printed it whole, password included. Such strings (every keyword one of
+  libpq's documented ones) are now live sources for `--from`, `--to`,
+  `inspect` and `--shadow`. Redaction no longer depends on recognition: the
+  values of `password`, `sslpassword`, `oauth_client_secret` and the SCRAM
+  keys are hidden in any letter case, with or without spaces around `=`,
+  quoted or not, and an unrecognised argument containing `@` is not echoed.
+  `SourceSpec`'s `Debug` output is redacted too.
+- Type spellings follow the PostgreSQL manual: bare `float` is
+  `double precision` and `float(p)` outside 1–53 is rejected; `dec(p,s)` is
+  `numeric(p,s)`; array dimensions and sizes (`int[][]`, `int[3]`) no
+  longer produce an `ALTER COLUMN ... TYPE`; bare `bpchar` stays `bpchar`
+  instead of becoming `character` (= `character(1)`); the one-byte `"char"`
+  type keeps its quotes in generated DDL.
+- An `--online` NOT NULL plan no longer reports its own helper
+  `DROP CONSTRAINT` as a destructive hazard, so `--fail-on-hazard` passes
+  for it. `PlanStatement` has a new `online_helper` field.
+
 ### Added
 
 - `pgdelta apply` plans like `diff` and executes the plan on the `--from`

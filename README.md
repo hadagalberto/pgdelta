@@ -2,8 +2,9 @@
 
 A single-binary Rust CLI + library that diffs two PostgreSQL schemas and
 generates a safe, dependency-ordered migration script. Sources can be `.sql`
-files, directories of `.sql` files ("declarative schema"), or live
-`postgres://` databases introspected through `pg_catalog` (PostgreSQL 13–18).
+files, directories of `.sql` files ("declarative schema"), or live databases
+(a `postgres://` URL or a libpq `host=... dbname=...` keyword/value string)
+introspected through `pg_catalog` (PostgreSQL 13–18).
 A `--shadow` source applies SQL to a throwaway database and introspects it —
 the most accurate mode, because PostgreSQL validates and normalises the DDL.
 
@@ -30,8 +31,8 @@ Once releases are published, prebuilt binaries for Linux, Windows and macOS
 
 * **Sources**: `.sql` files, directories of `.sql` files, `pg_dump
   --schema-only` output (session `SET`/`set_config`/`setval` lines and
-  `OWNER TO` are accepted and ignored), and live `postgres://` databases
-  introspected through `pg_catalog` (PostgreSQL 13–18). `--shadow` lets
+  `OWNER TO` are accepted and ignored), and live databases (`postgres://`
+  URLs or libpq keyword/value strings) introspected through `pg_catalog` (PostgreSQL 13–18). `--shadow` lets
   PostgreSQL itself validate and normalise SQL sources.
 * **Objects**: schemas, extensions, tables (columns, defaults, identity,
   generated columns, `STORAGE`, partitions), primary key / unique / check /
@@ -72,7 +73,7 @@ PostgreSQL citations.
 ## Usage
 
 All SQL-file examples below use the runnable fixtures in `examples/basic/`.
-Their output was verified with the exact commands shown; the `postgres://`
+Their output was verified with the exact commands shown; the live-database
 examples additionally need a reachable server. `pgdelta` below is the
 installed binary; from a clone, `cargo run -p pgdelta --` works the same.
 
@@ -113,6 +114,11 @@ pgdelta inspect crates/pgdelta-core/tests/fixtures/pg_dump_17_schema.sql
 # Diff a live database against a declarative schema; the URL comes from the
 # environment so the password stays out of the process list
 PGDELTA_FROM=postgres://user:pass@host/db \
+  pgdelta diff --to examples/basic/new.sql
+
+# libpq keyword/value connection strings work too (spaces around "=" are
+# optional; quote values that contain spaces)
+PGDELTA_FROM="host=db.example port=5432 user=app dbname=app password='s3 cret'" \
   pgdelta diff --to examples/basic/new.sql
 
 # Encrypted connection that verifies the server against a private CA
@@ -168,7 +174,7 @@ safely. `--color auto|always|never` controls ANSI colour (`auto` honours
 ### `apply`
 
 `pgdelta apply` plans exactly like `diff`, with `--from` as the database to
-migrate (it must be a `postgres://` URL), then executes the blocks in order.
+migrate (it must be a `postgres://` URL or a libpq keyword/value string), then executes the blocks in order.
 It first prints the statement counts and the hazard report; a plan with
 hazards is refused (exit 2) unless `--allow-hazards` is given, so review it
 with `pgdelta diff` first. Each statement prints its time
