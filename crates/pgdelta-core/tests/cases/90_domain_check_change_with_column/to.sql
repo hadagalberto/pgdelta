@@ -1,0 +1,2 @@
+CREATE DOMAIN d AS integer CHECK (VALUE > 1);
+CREATE TABLE t (x d);

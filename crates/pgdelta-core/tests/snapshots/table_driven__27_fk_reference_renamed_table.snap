@@ -6,8 +6,8 @@ expression: script
 -- from: <27_fk_reference_renamed_table/from.sql>
 -- to:   <27_fk_reference_renamed_table/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

@@ -99,6 +99,23 @@ pub(crate) enum Change {
         /// `ALTER TYPE ... ADD VALUE ... BEFORE/AFTER`).
         inserts: Vec<EnumInsert>,
     },
+    /// A domain changed only in its default and/or CHECK constraints:
+    /// reachable with `ALTER DOMAIN`, which (unlike `DROP TYPE`) works
+    /// while columns use the domain.
+    AlterDomain {
+        /// Schema name.
+        schema: String,
+        /// Domain name.
+        name: String,
+        /// New default when it was added or changed.
+        set_default: Option<String>,
+        /// True when the default was removed.
+        drop_default: bool,
+        /// CHECK constraints to drop (removed or changed), by name.
+        drop_checks: Vec<String>,
+        /// CHECK constraints to add (new or changed).
+        add_checks: Vec<crate::model::DomainConstraint>,
+    },
     /// An enum lost a value (or was reordered) while columns still use it.
     /// PostgreSQL cannot drop the old type until those columns are rewritten.
     ReplaceEnumInPlace {
@@ -279,6 +296,8 @@ pub(crate) enum AlterChange {
     AlterColumnType {
         /// Column name.
         column: String,
+        /// Old canonical type (decides whether a `USING` cast is needed).
+        from_type: String,
         /// New canonical type.
         data_type: String,
         /// New collation (replaces the old outright; `None` = type
@@ -612,12 +631,32 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
     diff_views(from, to, &recreate_views, changes);
 
     // ---- Routines --------------------------------------------------------
+    // Routines that must be dropped and recreated lose their comments and
+    // privileges with the old object; those are re-emitted below.
+    let mut recreated_routines: BTreeSet<String> = BTreeSet::new();
     for (key, target) in &to.routines {
         match from.routines.get(key) {
             None => changes.push(Change::UpsertRoutine {
                 routine: target.clone(),
                 create: true,
             }),
+            Some(source) if source != target && routine_needs_recreate(source, target) => {
+                changes.push(Change::DropRoutine {
+                    schema: key.0.clone(),
+                    name: key.1.clone(),
+                    signature: key.2.clone(),
+                    kind: source.kind,
+                });
+                changes.push(Change::UpsertRoutine {
+                    routine: target.clone(),
+                    create: true,
+                });
+                recreated_routines.insert(crate::model::routine_ref_name(
+                    &key.0,
+                    &key.1,
+                    std::slice::from_ref(&key.2),
+                ));
+            }
             Some(source) if source != target => changes.push(Change::UpsertRoutine {
                 routine: target.clone(),
                 create: false,
@@ -625,6 +664,12 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
             Some(_) => {}
         }
     }
+    let recreated = |object: &crate::model::ObjectRef| {
+        matches!(
+            object.kind,
+            crate::model::ObjectKind::Function | crate::model::ObjectKind::Procedure
+        ) && recreated_routines.contains(&object.name)
+    };
     for (key, source) in &from.routines {
         if !to.routines.contains_key(key) {
             changes.push(Change::DropRoutine {
@@ -709,7 +754,7 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
     // ---- Comments --------------------------------------------------------
     for (object, text) in &to.comments {
         match from.comments.get(object) {
-            Some(old) if old == text => {}
+            Some(old) if old == text && !recreated(object) => {}
             _ => changes.push(Change::SetComment {
                 object: object.clone(),
                 text: text.clone(),
@@ -726,7 +771,7 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
 
     // ---- Grants ----------------------------------------------------------
     for (key, target) in &to.grants {
-        match from.grants.get(key) {
+        match from.grants.get(key).filter(|_| !recreated(&key.0)) {
             None => changes.push(Change::SetGrant {
                 grant: target.clone(),
             }),
@@ -807,6 +852,10 @@ fn diff_type(
     changes: &mut Vec<Change>,
 ) {
     if source.kind == target.kind {
+        return;
+    }
+    if let Some(change) = alter_domain(key, &source.kind, &target.kind) {
+        changes.push(change);
         return;
     }
     if let (PgTypeKind::Enum { values: from }, PgTypeKind::Enum { values: to }) =
@@ -899,6 +948,123 @@ fn diff_type(
     changes.push(Change::ReplaceType {
         pg_type: target.clone(),
     });
+}
+
+/// True when `CREATE OR REPLACE` cannot turn `source` into `target` and the
+/// routine has to be dropped and created again.
+///
+/// PostgreSQL docs, CREATE FUNCTION: "CREATE OR REPLACE FUNCTION will not
+/// let you change the return type of an existing function ... (When using
+/// OUT parameters, that means you cannot change the types of any OUT
+/// parameters except by dropping the function.)"; the server also refuses
+/// to rename an input parameter or remove a parameter default, and to turn
+/// a function into a procedure or back ("cannot change routine kind").
+fn routine_needs_recreate(source: &crate::model::Routine, target: &crate::model::Routine) -> bool {
+    if source.kind != target.kind
+        || source.return_type != target.return_type
+        || source.returns_setof != target.returns_setof
+        || source.return_table != target.return_table
+    {
+        return true;
+    }
+    let outputs = |routine: &crate::model::Routine| -> Vec<String> {
+        routine
+            .args
+            .iter()
+            .filter(|arg| {
+                matches!(
+                    arg.mode,
+                    crate::model::ArgMode::Out | crate::model::ArgMode::InOut
+                )
+            })
+            .map(|arg| arg.data_type.clone())
+            .collect()
+    };
+    if outputs(source) != outputs(target) {
+        return true;
+    }
+    let inputs = |routine: &crate::model::Routine| -> Vec<(Option<String>, bool)> {
+        routine
+            .args
+            .iter()
+            .filter(|arg| arg.mode.is_input())
+            .map(|arg| (arg.name.clone(), arg.default.is_some()))
+            .collect()
+    };
+    inputs(source).iter().zip(inputs(target)).any(
+        |((old_name, old_default), (new_name, new_default))| {
+            (old_name.is_some() && *old_name != new_name) || (*old_default && !new_default)
+        },
+    )
+}
+
+/// Plans an in-place `ALTER DOMAIN` when only the default and CHECK
+/// constraints differ. Base type, collation and NOT NULL changes keep the
+/// drop-and-recreate path: a base type cannot be changed by ALTER DOMAIN at
+/// all (PostgreSQL docs, ALTER DOMAIN), and NOT NULL naming differs across
+/// supported servers.
+fn alter_domain(
+    key: &(String, String),
+    source: &PgTypeKind,
+    target: &PgTypeKind,
+) -> Option<Change> {
+    use crate::model::DomainConstraintKind;
+    let (
+        PgTypeKind::Domain {
+            base_type: from_base,
+            collation: from_collation,
+            default: from_default,
+            constraints: from_constraints,
+        },
+        PgTypeKind::Domain {
+            base_type: to_base,
+            collation: to_collation,
+            default: to_default,
+            constraints: to_constraints,
+        },
+    ) = (source, target)
+    else {
+        return None;
+    };
+    let not_null = |constraints: &[crate::model::DomainConstraint]| -> Vec<String> {
+        constraints
+            .iter()
+            .filter(|c| matches!(c.kind, DomainConstraintKind::NotNull))
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    if from_base != to_base
+        || from_collation != to_collation
+        || not_null(from_constraints) != not_null(to_constraints)
+    {
+        return None;
+    }
+    let checks = |constraints: &[crate::model::DomainConstraint]| {
+        constraints
+            .iter()
+            .filter(|c| matches!(c.kind, DomainConstraintKind::Check { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (from_checks, to_checks) = (checks(from_constraints), checks(to_constraints));
+    let drop_checks = from_checks
+        .iter()
+        .filter(|old| !to_checks.contains(old))
+        .map(|old| old.name.clone())
+        .collect();
+    let add_checks = to_checks
+        .iter()
+        .filter(|new| !from_checks.contains(new))
+        .cloned()
+        .collect();
+    Some(Change::AlterDomain {
+        schema: key.0.clone(),
+        name: key.1.clone(),
+        set_default: to_default.clone().filter(|_| from_default != to_default),
+        drop_default: from_default.is_some() && to_default.is_none(),
+        drop_checks,
+        add_checks,
+    })
 }
 
 /// Finds columns of every table in `from` whose type is the enum named by
@@ -1086,6 +1252,7 @@ fn diff_column(
     if from.data_type != to.data_type || from.collation != to.collation {
         alters.push(AlterChange::AlterColumnType {
             column: to.name.clone(),
+            from_type: from.data_type.clone(),
             data_type: to.data_type.clone(),
             collation: to.collation.clone(),
             from_default: from.default.clone(),

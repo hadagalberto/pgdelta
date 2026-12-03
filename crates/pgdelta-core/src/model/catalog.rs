@@ -19,6 +19,11 @@ use super::view::View;
 /// The schema that exists in every database and is never created or dropped.
 pub const PUBLIC_SCHEMA: &str = "public";
 
+/// Model spelling of the `PUBLIC` pseudo-role in grants (`GRANT ... TO
+/// PUBLIC`). Both the SQL parser and live introspection (ACL entries for
+/// grantee OID 0) produce exactly this string.
+pub const PUBLIC_GRANTEE: &str = "PUBLIC";
+
 /// A schema in the catalog.
 ///
 /// `public` is ambient: it exists in every database and is never created

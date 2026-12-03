@@ -46,6 +46,7 @@ pub struct Case {
     pub to_sql: String,
     /// Minimum PostgreSQL major version the SQL is valid on (1 when the
     /// case carries no gate).
+    #[allow(dead_code)]
     pub min_pg_version: i32,
     /// Planner options from `options.txt` (defaults when absent).
     pub options: PlanOptions,

@@ -30,7 +30,7 @@ pub mod trigger;
 pub mod types;
 pub mod view;
 
-pub use catalog::{Catalog, Extension, PUBLIC_SCHEMA, Schema};
+pub use catalog::{Catalog, Extension, PUBLIC_GRANTEE, PUBLIC_SCHEMA, Schema};
 pub use constraint::{Constraint, ConstraintKind, Deferrable, FkAction, FkMatch};
 pub use index::{Index, IndexElem, IndexElemKind, NullsOrder, SortOrder};
 pub use objects::{Grant, ObjectKind, ObjectRef, routine_ref_name};

@@ -555,6 +555,9 @@ fn parse_domain_action(
             .parse_ident()
             .ok_or_else(|| Error::parse(source, index, "expected a constraint name", text))?;
         let constraint = parse_domain_check_body(source, index, cursor, name, text)?;
+        // `NOT VALID` only defers the check of existing values (ALTER
+        // DOMAIN docs); the catalog model records the constraint itself.
+        let _ = cursor.eat_words2("NOT", "VALID");
         return Ok(TypeAction::AddDomainConstraint { constraint });
     }
     if cursor.eat_word("CHECK") {

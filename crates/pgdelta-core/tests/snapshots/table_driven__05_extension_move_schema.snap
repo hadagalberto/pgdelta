@@ -6,8 +6,8 @@ expression: script
 -- from: <05_extension_move_schema/from.sql>
 -- to:   <05_extension_move_schema/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

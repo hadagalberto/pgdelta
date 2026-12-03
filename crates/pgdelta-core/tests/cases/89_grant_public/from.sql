@@ -1,0 +1,2 @@
+CREATE TABLE t (id integer);
+GRANT INSERT ON t TO PUBLIC;

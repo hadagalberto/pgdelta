@@ -6,8 +6,8 @@ expression: script
 -- from: <60_view_change/from.sql>
 -- to:   <60_view_change/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

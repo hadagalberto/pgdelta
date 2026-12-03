@@ -6,13 +6,11 @@ expression: script
 -- from: <54_domain_default_change/from.sql>
 -- to:   <54_domain_default_change/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 
-DROP TYPE "public"."priority";
-
-CREATE DOMAIN "public"."priority" AS integer DEFAULT 5;
+ALTER DOMAIN "public"."priority" SET DEFAULT 5;
 
 COMMIT;

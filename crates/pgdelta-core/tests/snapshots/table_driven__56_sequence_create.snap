@@ -6,8 +6,8 @@ expression: script
 -- from: <56_sequence_create/from.sql>
 -- to:   <56_sequence_create/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

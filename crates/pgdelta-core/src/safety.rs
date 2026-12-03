@@ -323,6 +323,12 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
             "DROP COLUMN discards the data in that column for every row.",
         ));
     }
+    if n.starts_with("drop function ") || n.starts_with("drop procedure ") {
+        out.push(destructive(
+            "drop-routine",
+            "DROP FUNCTION/PROCEDURE fails while views, triggers, column defaults or constraints still depend on the routine (RESTRICT is the default), and callers fail until it is created again (PostgreSQL DROP FUNCTION).",
+        ));
+    }
     if n.contains("drop constraint ") {
         out.push(destructive(
             "drop-constraint",
@@ -523,11 +529,33 @@ pub(crate) fn analyze_plan(plan: &mut Plan, from: &Catalog, to: &Catalog) {
         };
         for action in actions {
             let AlterChange::AlterColumnType {
-                column, data_type, ..
+                column,
+                from_type,
+                data_type,
+                ..
             } = action
             else {
                 continue;
             };
+            if crate::plan::needs_using_cast(&from_type, &data_type) {
+                let object = format!("{name}.{column}");
+                for statement in plan.statements_mut() {
+                    if statement.object == object
+                        && normalize(&statement.sql).contains(" using ")
+                        && !statement
+                            .hazards
+                            .iter()
+                            .any(|h| h.code == "type-cast-may-fail")
+                    {
+                        statement.hazards.push(destructive(
+                            "type-cast-may-fail",
+                            format!(
+                                "There is no assignment cast from {from_type} to {data_type}, so the column is converted with an explicit cast (USING); rows whose value cannot be cast make the statement fail (PostgreSQL ALTER TABLE, SET DATA TYPE)."
+                            ),
+                        ));
+                    }
+                }
+            }
             let Some(old) = from.table(&schema, &name).and_then(|t| t.column(&column)) else {
                 continue;
             };

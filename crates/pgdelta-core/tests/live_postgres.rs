@@ -100,15 +100,9 @@ async fn apply_sql(client: &Client, sql: &str, context: &str) {
 fn report_failures(test: &str, failures: &[String]) {
     assert!(
         failures.is_empty(),
-        "{test}: {} case(s) failed:
-
-{}",
+        "{test}: {} case(s) failed:\n\n{}",
         failures.len(),
-        failures.join(
-            "
-
-"
-        )
+        failures.join("\n\n")
     );
 }
 
@@ -455,8 +449,7 @@ async fn converge_case(
         .map_err(|error| format!("{}: verifying: {error}", case.name))?;
     if !verification.is_empty() {
         return Err(format!(
-            "{}: models differ:
-{}",
+            "{}: models differ:\n{}",
             case.name,
             pgdelta_core::plan::render_sql(&verification)
         ));
@@ -469,8 +462,7 @@ async fn converge_case(
     let target_dump = dump_schema(to_url, &case.name);
     if after_dump != target_dump {
         return Err(format!(
-            "{}: pg_dump --schema-only convergence failed (migrated vs target):
-{}",
+            "{}: pg_dump --schema-only convergence failed (migrated vs target):\n{}",
             case.name,
             first_difference(&after_dump, &target_dump)
         ));
@@ -488,17 +480,10 @@ fn first_difference(left: &str, right: &str) -> String {
         .position(|(a, b)| a != b)
         .unwrap_or_else(|| left.len().min(right.len()));
     let from = index.saturating_sub(3);
-    let show = |lines: &[&str]| {
-        lines[from.min(lines.len())..(index + 4).min(lines.len())].join(
-            "
-",
-        )
-    };
+    let show =
+        |lines: &[&str]| lines[from.min(lines.len())..(index + 4).min(lines.len())].join("\n");
     format!(
-        "--- migrated (line {}):
-{}
---- target:
-{}",
+        "--- migrated (line {}):\n{}\n--- target:\n{}",
         index + 1,
         show(&left),
         show(&right)

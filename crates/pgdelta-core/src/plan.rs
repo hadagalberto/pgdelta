@@ -175,6 +175,9 @@ mod rank {
     pub(crate) const ALTER_TYPE: u32 = 115;
     /// `ALTER SEQUENCE`.
     pub(crate) const ALTER_SEQUENCE: u32 = 116;
+    /// `ALTER DOMAIN ... ADD CONSTRAINT`/`VALIDATE` (after routines, so a
+    /// CHECK may call a function created by the same plan).
+    pub(crate) const ALTER_DOMAIN_CHECK: u32 = 127;
     /// `CREATE FUNCTION`/`CREATE PROCEDURE`.
     pub(crate) const CREATE_ROUTINE: u32 = 125;
     /// `CREATE VIEW`/`CREATE MATERIALIZED VIEW` (after altering tables).
@@ -524,7 +527,7 @@ fn plan_impl(
                     format!(
                         "REVOKE {list} ON {} FROM {};",
                         object.render(),
-                        quote_ident(grantee)
+                        render_grantee(grantee)
                     ),
                 ));
             }
@@ -796,6 +799,81 @@ fn plan_impl(
                     render_create_type(pg_type),
                 ));
             }
+            Change::AlterDomain {
+                schema,
+                name,
+                set_default,
+                drop_default,
+                drop_checks,
+                add_checks,
+            } => {
+                // PostgreSQL docs, ALTER DOMAIN: ADD CONSTRAINT ... NOT VALID
+                // skips the check of existing column values, VALIDATE
+                // CONSTRAINT performs it afterwards. The constraint is
+                // dropped first so a changed CHECK can keep its name.
+                let object = qualified(schema, name);
+                let base = format!("alter-domain:{schema}:{name}");
+                let mut drop_keys = Vec::new();
+                for constraint in drop_checks {
+                    let key = format!("{base}:0-drop:{constraint}");
+                    nodes.push(node(
+                        rank::ALTER_TYPE,
+                        key.clone(),
+                        "alter",
+                        object.clone(),
+                        format!(
+                            "ALTER DOMAIN {object} DROP CONSTRAINT {};",
+                            quote_ident(constraint)
+                        ),
+                    ));
+                    drop_keys.push(key);
+                }
+                let default_sql = match (set_default, drop_default) {
+                    (Some(expr), _) => Some(format!("ALTER DOMAIN {object} SET DEFAULT {expr};")),
+                    (None, true) => Some(format!("ALTER DOMAIN {object} DROP DEFAULT;")),
+                    (None, false) => None,
+                };
+                if let Some(sql) = default_sql {
+                    nodes.push(node(
+                        rank::ALTER_TYPE,
+                        format!("{base}:1-default"),
+                        "alter",
+                        object.clone(),
+                        sql,
+                    ));
+                }
+                for constraint in add_checks {
+                    let crate::model::DomainConstraintKind::Check { expr } = &constraint.kind
+                    else {
+                        continue;
+                    };
+                    let add_key = format!("{base}:2-add:{}", constraint.name);
+                    let mut add = node(
+                        rank::ALTER_DOMAIN_CHECK,
+                        add_key.clone(),
+                        "alter",
+                        object.clone(),
+                        format!(
+                            "ALTER DOMAIN {object} ADD CONSTRAINT {} CHECK ({expr}) NOT VALID;",
+                            quote_ident(&constraint.name)
+                        ),
+                    );
+                    add.after.clone_from(&drop_keys);
+                    nodes.push(add);
+                    let mut validate = node(
+                        rank::ALTER_DOMAIN_CHECK,
+                        format!("{base}:3-validate:{}", constraint.name),
+                        "alter",
+                        object.clone(),
+                        format!(
+                            "ALTER DOMAIN {object} VALIDATE CONSTRAINT {};",
+                            quote_ident(&constraint.name)
+                        ),
+                    );
+                    validate.after.push(add_key);
+                    nodes.push(validate);
+                }
+            }
             Change::AlterEnum {
                 schema,
                 name,
@@ -1035,7 +1113,7 @@ fn plan_impl(
                     format!(
                         "GRANT {list} ON {} TO {}{option};",
                         grant.object.render(),
-                        quote_ident(&grant.grantee)
+                        render_grantee(&grant.grantee)
                     ),
                 ));
             }
@@ -1092,6 +1170,20 @@ fn plan_impl(
     let sorted = dep::toposort(nodes)?;
 
     let mut sections = Vec::new();
+    // `ALTER TYPE ... ADD VALUE` gets its own, earlier transaction: a new
+    // enum label "cannot be used until the transaction that added it has
+    // been committed" (PostgreSQL docs, ALTER TYPE, Notes), so a default,
+    // check or view in the main block that mentions it would fail with
+    // "unsafe use of new value". The statement only needs the enum itself,
+    // which already exists in `from`.
+    let (enum_values, sorted): (Vec<PlanStatement>, Vec<PlanStatement>) =
+        sorted.into_iter().partition(is_enum_add_value);
+    if !enum_values.is_empty() {
+        sections.push(PlanSection {
+            transactional: true,
+            statements: enum_values,
+        });
+    }
     let transactional: Vec<PlanStatement> =
         sorted.iter().filter(|s| s.transactional).cloned().collect();
     let non_transactional: Vec<PlanStatement> = sorted
@@ -1116,6 +1208,10 @@ fn plan_impl(
         from_desc: from_desc.to_owned(),
         to_desc: to_desc.to_owned(),
     })
+}
+
+fn is_enum_add_value(statement: &PlanStatement) -> bool {
+    statement.sql.starts_with("ALTER TYPE ") && statement.sql.contains(" ADD VALUE ")
 }
 
 /// All `DROP VIEW` node keys that must precede a `DROP TABLE` of
@@ -1177,6 +1273,7 @@ fn render_alter_statements(
         AlterChange::DropConstraint { .. } | AlterChange::DropColumn { .. } => Vec::new(),
         AlterChange::AlterColumnType {
             column,
+            from_type,
             data_type,
             collation,
             from_default,
@@ -1201,6 +1298,13 @@ fn render_alter_statements(
             );
             if let Some(collation) = collation {
                 sql.push_str(&format!(" COLLATE {}", render_collation(collation)));
+            }
+            if needs_using_cast(from_type, data_type) {
+                sql.push_str(&format!(
+                    " USING {}::{}",
+                    quote_ident(column),
+                    render_type(data_type)
+                ));
             }
             sql.push(';');
             out.push((
@@ -1694,10 +1798,12 @@ pub fn render_sql(plan: &Plan) -> String {
     out.push_str(&format!("-- from: {}\n", plan.from_desc));
     out.push_str(&format!("-- to:   {}\n", plan.to_desc));
     out.push_str("--\n");
-    out.push_str("-- The first block runs inside a single transaction.\n");
-    out.push_str("-- Any following block must run outside a transaction block.\n\n");
+    out.push_str(SCRIPT_HEADER);
     for section in &plan.sections {
         if section.transactional {
+            if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
             out.push_str("BEGIN;\n\n");
             for statement in &section.statements {
                 out.push_str(&statement.sql);
@@ -1719,6 +1825,10 @@ pub fn render_sql(plan: &Plan) -> String {
     }
     out
 }
+
+/// Fixed explanation printed at the top of every SQL script.
+pub const SCRIPT_HEADER: &str = "-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;\n\
+     -- statements outside those blocks must run outside a transaction block.\n\n";
 
 /// Renders the plan as JSON (`--json`).
 ///
@@ -1764,6 +1874,82 @@ pub fn render_json(plan: &Plan) -> Result<Value> {
 // ---------------------------------------------------------------------------
 // Rendering helpers for milestone-2 object kinds.
 // ---------------------------------------------------------------------------
+
+/// True when `ALTER COLUMN ... TYPE` from `from` to `to` needs an explicit
+/// `USING col::to` clause.
+///
+/// Without `USING`, PostgreSQL converts the old values with an *assignment*
+/// cast and rejects the statement when none exists (ALTER TABLE, SET DATA
+/// TYPE: "the USING clause must be provided if there is no implicit or
+/// assignment cast from old to new type"). The families below have implicit
+/// or assignment casts between all their members in `pg_cast` (Chapter 10
+/// "Type Conversion" and the CREATE CAST notes: I/O conversion casts *to*
+/// string types are assignment casts). Everything else gets an explicit
+/// cast. Assignment casts are kept where they exist on purpose: an explicit
+/// cast to `character varying(n)` or `bit(n)` silently truncates, an
+/// assignment cast raises an error instead.
+pub(crate) fn needs_using_cast(from: &str, to: &str) -> bool {
+    fn base(t: &str) -> String {
+        let mut out = String::with_capacity(t.len());
+        let mut depth = 0u32;
+        for c in t.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    const NUMERIC: &[&str] = &[
+        "smallint",
+        "integer",
+        "bigint",
+        "real",
+        "double precision",
+        "numeric",
+    ];
+    const STRING: &[&str] = &["text", "character varying", "character"];
+    const DATETIME: &[&str] = &[
+        "date",
+        "timestamp without time zone",
+        "timestamp",
+        "timestamp with time zone",
+    ];
+    const TIME: &[&str] = &["time without time zone", "time", "time with time zone"];
+    const BITS: &[&str] = &["bit", "bit varying"];
+    let (from, to) = (base(from), base(to));
+    if from == to {
+        // Same type, different typmod: a length-coercion assignment cast.
+        return false;
+    }
+    if from.ends_with("[]") || to.ends_with("[]") {
+        let (Some(from_elem), Some(to_elem)) = (from.strip_suffix("[]"), to.strip_suffix("[]"))
+        else {
+            return true;
+        };
+        return needs_using_cast(from_elem, to_elem);
+    }
+    if STRING.contains(&to.as_str()) {
+        return false;
+    }
+    let same_family =
+        |family: &[&str]| family.contains(&from.as_str()) && family.contains(&to.as_str());
+    !(same_family(NUMERIC) || same_family(DATETIME) || same_family(TIME) || same_family(BITS))
+}
+
+/// Renders a `GRANT`/`REVOKE` grantee. `PUBLIC` is a key word naming the
+/// pseudo-role of all roles (PostgreSQL docs, GRANT: "the key word PUBLIC
+/// indicates that the privileges are to be granted to all roles"); quoting
+/// it would name an ordinary role called `PUBLIC` instead.
+fn render_grantee(grantee: &str) -> String {
+    if grantee == crate::model::PUBLIC_GRANTEE {
+        "PUBLIC".to_owned()
+    } else {
+        quote_ident(grantee)
+    }
+}
 
 /// Renders `CREATE TYPE` / `CREATE DOMAIN`.
 fn render_create_type(pg_type: &crate::model::PgType) -> String {
@@ -2114,6 +2300,44 @@ fn render_partition_by(partition: &crate::model::Partitioning) -> String {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Expectations from `pg_cast` (castcontext `i`/`a` = no USING needed,
+    /// `e` or no cast = USING needed) and the CREATE CAST notes on I/O
+    /// conversion casts, not from this function's own output.
+    #[test]
+    fn using_cast_follows_assignment_casts() {
+        let needs = [
+            ("text", "integer"),               // text -> int4: no cast but I/O, explicit only
+            ("character varying(20)", "uuid"), // I/O from a string type: explicit
+            ("integer", "boolean"),            // int4 -> bool: castcontext 'e'
+            ("text", "mood"),                  // string -> enum: I/O, explicit
+            ("jsonb", "integer"),              // jsonb -> int4: castcontext 'e'
+            ("text[]", "integer[]"),           // element rule applies to arrays
+            ("integer", "integer[]"),          // scalar -> array: no cast
+        ];
+        for (from, to) in needs {
+            assert!(needs_using_cast(from, to), "{from} -> {to} needs USING");
+        }
+        let assignment = [
+            ("integer", "bigint"),                             // int4 -> int8: implicit
+            ("bigint", "integer"),                             // int8 -> int4: assignment
+            ("numeric(10,2)", "double precision"),             // implicit
+            ("character varying(10)", "character varying(5)"), // length coercion
+            ("integer", "text"),                               // I/O to a string type: assignment
+            ("mood", "text"),                                  // enum -> text: I/O assignment
+            ("timestamp without time zone", "timestamp(3) with time zone"),
+            ("date", "timestamp without time zone"), // implicit
+            ("time without time zone", "time with time zone"),
+            ("bit(4)", "bit varying(8)"), // implicit
+            ("integer[]", "bigint[]"),    // array coercion via element cast
+        ];
+        for (from, to) in assignment {
+            assert!(
+                !needs_using_cast(from, to),
+                "{from} -> {to} has an assignment cast"
+            );
+        }
+    }
 
     /// PostgreSQL's DROP TABLE RESTRICT considers dependent views in every
     /// schema, not just the table's own schema (review finding 7).

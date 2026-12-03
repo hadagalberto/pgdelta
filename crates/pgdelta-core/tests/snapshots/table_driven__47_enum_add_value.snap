@@ -6,8 +6,8 @@ expression: script
 -- from: <47_enum_add_value/from.sql>
 -- to:   <47_enum_add_value/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

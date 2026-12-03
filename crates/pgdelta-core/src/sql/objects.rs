@@ -2330,7 +2330,7 @@ pub(crate) fn parse_grant(
     let mut grantees = Vec::new();
     loop {
         if cursor.eat_word("PUBLIC") {
-            grantees.push("PUBLIC".to_owned());
+            grantees.push(crate::model::PUBLIC_GRANTEE.to_owned());
         } else if cursor.eat_word("GROUP") {
             let role = cursor
                 .parse_ident()

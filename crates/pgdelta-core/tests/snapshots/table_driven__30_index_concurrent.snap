@@ -6,8 +6,8 @@ expression: script
 -- from: <30_index_concurrent/from.sql>
 -- to:   <30_index_concurrent/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 
 -- Non-transactional section (cannot run inside a transaction block):

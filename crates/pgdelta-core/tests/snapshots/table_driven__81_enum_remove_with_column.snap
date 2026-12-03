@@ -6,8 +6,8 @@ expression: script
 -- from: <81_enum_remove_with_column/from.sql>
 -- to:   <81_enum_remove_with_column/to.sql>
 --
--- The first block runs inside a single transaction.
--- Any following block must run outside a transaction block.
+-- Run the blocks in order. Each BEGIN ... COMMIT block is one transaction;
+-- statements outside those blocks must run outside a transaction block.
 
 BEGIN;
 

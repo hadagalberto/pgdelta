@@ -1992,8 +1992,10 @@ async fn introspect_grants(client: &Client, catalog: &mut Catalog) -> Result<()>
         if owner == grantee_oid {
             continue;
         }
+        // ACL entries for OID 0 are grants to the PUBLIC pseudo-role; the
+        // SQL parser models `TO PUBLIC` with the same spelling.
         let grantee = if grantee_oid == 0 {
-            "public".to_owned()
+            crate::model::PUBLIC_GRANTEE.to_owned()
         } else {
             role_lookup
                 .get(&grantee_oid)
