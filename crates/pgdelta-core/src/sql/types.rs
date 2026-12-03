@@ -90,7 +90,7 @@ pub(crate) fn parse_create_type(
             values: parse_labels(source, index, cursor, text)?,
         }
     } else if cursor.eat_words2("AS", "RANGE") {
-        parse_range(source, index, cursor, text)?
+        parse_range(source, index, cursor, &type_name, text)?
     } else if cursor.eat_word("AS") && cursor.at_lparen() {
         PgTypeKind::Composite {
             attributes: parse_attributes(source, index, cursor, text)?,
@@ -742,7 +742,17 @@ fn parse_attributes(
     Ok(attrs)
 }
 
-fn parse_range(source: &str, index: usize, cursor: &mut Cursor, text: &str) -> Result<PgTypeKind> {
+fn parse_range(
+    source: &str,
+    index: usize,
+    cursor: &mut Cursor,
+    type_name: &str,
+    text: &str,
+) -> Result<PgTypeKind> {
+    // Function and multirange names: `public`/`pg_catalog` are on every
+    // search path, and introspection reports the bare `proname`, so
+    // `public.int4range_diff` (as pg_dump writes it) is `int4range_diff`.
+    let unqualified = |parts: Vec<String>| super::unqualified_catalog_name(parts).join(".");
     if !cursor.eat_lparen() {
         return Err(Error::parse(
             source,
@@ -780,10 +790,13 @@ fn parse_range(source: &str, index: usize, cursor: &mut Cursor, text: &str) -> R
                 subtype_opclass = cursor.parse_object_name().map(|p| p.join("."));
             }
             "COLLATION" => collation = cursor.parse_object_name().map(|p| p.join(".")),
-            "CANONICAL" => canonical = cursor.parse_object_name().map(|p| p.join(".")),
-            "SUBTYPE_DIFF" => subtype_diff = cursor.parse_object_name().map(|p| p.join(".")),
+            "CANONICAL" => canonical = cursor.parse_object_name().map(unqualified),
+            "SUBTYPE_DIFF" => subtype_diff = cursor.parse_object_name().map(unqualified),
             "MULTIRANGE_TYPE_NAME" => {
-                multirange_type_name = cursor.parse_object_name().map(|p| p.join("."));
+                multirange_type_name = cursor
+                    .parse_object_name()
+                    .map(unqualified)
+                    .filter(|name| *name != default_multirange_name(type_name));
             }
             other => {
                 return Err(Error::unsupported(
@@ -823,6 +836,17 @@ fn parse_range(source: &str, index: usize, cursor: &mut Cursor, text: &str) -> R
         subtype_diff,
         multirange_type_name,
     })
+}
+
+/// The multirange name PostgreSQL picks when `MULTIRANGE_TYPE_NAME` is
+/// omitted (CREATE TYPE docs, Range Types): the first `range` in the type
+/// name becomes `multirange`, otherwise `_multirange` is appended. Writing
+/// the default explicitly (`pg_dump` always does) is the same type.
+fn default_multirange_name(range_name: &str) -> String {
+    match range_name.find("range") {
+        Some(at) => format!("{}multirange{}", &range_name[..at], &range_name[at + 5..]),
+        None => format!("{range_name}_multirange"),
+    }
 }
 
 /// Parses the domain constraints of a `CREATE DOMAIN`, auto-naming unnamed

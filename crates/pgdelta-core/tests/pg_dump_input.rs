@@ -3,137 +3,32 @@
 //! A dump carries statements that describe the *session* or *ownership*
 //! rather than the schema: psql meta-commands (`\restrict`, written by
 //! `pg_dump` 17.6+ / 18), `SET ...`, `SELECT pg_catalog.set_config(...)`,
-//! `SELECT pg_catalog.setval(...)` and `ALTER ... OWNER TO`. pgdelta must
-//! load such a file and produce the same catalog as the plain DDL it
-//! describes. The oracle is the hand-written plain schema below: planning
-//! between the two must produce no statements.
+//! `SELECT pg_catalog.setval(...)` and `ALTER ... OWNER TO`. It also spells
+//! expressions the way PostgreSQL deparses them (`CHECK ((amount <>
+//! (0)::numeric))`, `public.`-qualified names). pgdelta must load such a
+//! file and produce the same catalog as the DDL that built the database.
+//!
+//! The fixture is a real dump taken from CI (see its header); the oracle is
+//! the hand-written `to.sql` of the case it was dumped from: planning
+//! between the two must produce no statements, in both directions. The live
+//! test `pg_dump_output_loads_and_matches_live` does the same for every case
+//! on every server version.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pgdelta_core::{catalog_from_sql, plan};
 
-/// Shaped like `pg_dump 17 --schema-only` output (synthetic objects). The
-/// statement forms follow what `pg_dump` writes: owner changes after every
-/// object, `ALTER TABLE ONLY ... ADD CONSTRAINT`, `setval` for sequences and
-/// a schema-qualified `COMMENT ON COLUMN`.
-const DUMP: &str = r"--
--- PostgreSQL database dump
---
-
-\restrict Zx9synthetic0key
-
--- Dumped from database version 17.6
--- Dumped by pg_dump version 17.6
-
-SET statement_timeout = 0;
-SET lock_timeout = 0;
-SET idle_in_transaction_session_timeout = 0;
-SET transaction_timeout = 0;
-SET client_encoding = 'UTF8';
-SET standard_conforming_strings = on;
-SELECT pg_catalog.set_config('search_path', '', false);
-SET check_function_bodies = false;
-SET xmloption = content;
-SET client_min_messages = warning;
-SET row_security = off;
-
-CREATE SCHEMA app;
-
-ALTER SCHEMA app OWNER TO postgres;
-
-CREATE TYPE app.mood AS ENUM (
-    'sad',
-    'ok'
-);
-
-ALTER TYPE app.mood OWNER TO postgres;
-
-CREATE FUNCTION app.add(a integer, b integer) RETURNS integer
-    LANGUAGE sql IMMUTABLE
-    AS $$ SELECT a + b $$;
-
-ALTER FUNCTION app.add(a integer, b integer) OWNER TO postgres;
-
-SET default_tablespace = '';
-
-SET default_table_access_method = heap;
-
-CREATE TABLE app.users (
-    id integer NOT NULL,
-    email text NOT NULL,
-    mood app.mood DEFAULT 'ok'::app.mood
-);
-
-ALTER TABLE app.users OWNER TO postgres;
-
-COMMENT ON COLUMN app.users.email IS 'login';
-
-CREATE SEQUENCE app.users_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE app.users_id_seq OWNER TO postgres;
-
-ALTER SEQUENCE app.users_id_seq OWNED BY app.users.id;
-
-CREATE VIEW app.emails AS
- SELECT email
-   FROM app.users;
-
-ALTER VIEW app.emails OWNER TO postgres;
-
-ALTER TABLE ONLY app.users ALTER COLUMN id SET DEFAULT nextval('app.users_id_seq'::regclass);
-
-SELECT pg_catalog.setval('app.users_id_seq', 1, false);
-
-ALTER TABLE ONLY app.users
-    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
-
-CREATE UNIQUE INDEX users_email_key ON app.users USING btree (email);
-
-GRANT SELECT ON TABLE app.users TO PUBLIC;
-
---
--- PostgreSQL database dump complete
---
-
-\unrestrict Zx9synthetic0key
-";
-
-/// The same schema written by hand, without session, ownership or data
-/// statements.
-const PLAIN: &str = r"
-CREATE SCHEMA app;
-CREATE TYPE app.mood AS ENUM ('sad', 'ok');
-CREATE FUNCTION app.add(a integer, b integer) RETURNS integer
-    LANGUAGE sql IMMUTABLE
-    AS $$ SELECT a + b $$;
-CREATE TABLE app.users (
-    id integer NOT NULL,
-    email text NOT NULL,
-    mood app.mood DEFAULT 'ok'::app.mood
-);
-COMMENT ON COLUMN app.users.email IS 'login';
-CREATE SEQUENCE app.users_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;
-ALTER SEQUENCE app.users_id_seq OWNED BY app.users.id;
-CREATE VIEW app.emails AS SELECT email FROM app.users;
-ALTER TABLE app.users ALTER COLUMN id SET DEFAULT nextval('app.users_id_seq'::regclass);
-ALTER TABLE app.users ADD CONSTRAINT users_pkey PRIMARY KEY (id);
-CREATE UNIQUE INDEX users_email_key ON app.users USING btree (email);
-GRANT SELECT ON TABLE app.users TO PUBLIC;
-";
+const FIXTURE: &str = include_str!("fixtures/pg_dump_17_schema.sql");
+const FIXTURE_SOURCE: &str = include_str!("cases/45_mixed_kitchen_sink/to.sql");
 
 #[test]
 fn pg_dump_schema_output_loads_like_the_plain_schema() {
-    let dump = catalog_from_sql(DUMP, "dump.sql").expect("a pg_dump file must load");
-    let plain = catalog_from_sql(PLAIN, "plain.sql").expect("plain schema");
+    let dump =
+        catalog_from_sql(FIXTURE, "pg_dump_17_schema.sql").expect("a pg_dump file must load");
+    let plain = catalog_from_sql(FIXTURE_SOURCE, "to.sql").expect("the case source");
     for (from, to, from_name, to_name) in [
-        (&dump, &plain, "dump", "plain"),
-        (&plain, &dump, "plain", "dump"),
+        (&dump, &plain, "dump", "to.sql"),
+        (&plain, &dump, "to.sql", "dump"),
     ] {
         let statements: Vec<String> = plan(from, to, from_name, to_name)
             .expect("planning")
@@ -146,6 +41,80 @@ fn pg_dump_schema_output_loads_like_the_plain_schema() {
             "{from_name} -> {to_name} should be empty, got {statements:?}"
         );
     }
+}
+
+/// The deparsed spellings in the fixture, checked one by one against the
+/// form an author writes (PostgreSQL docs: a cast of an untyped literal to
+/// the column's type, redundant parentheses, `WITH SCHEMA public` and the
+/// default identity sequence name do not change the object).
+#[test]
+fn deparsed_spellings_match_authored_ones() {
+    for (dumped, authored) in [
+        (
+            "CREATE TABLE t (a numeric); ALTER TABLE t ADD CONSTRAINT c CHECK ((a <> (0)::numeric));",
+            "CREATE TABLE t (a numeric); ALTER TABLE t ADD CONSTRAINT c CHECK (a <> 0);",
+        ),
+        (
+            "CREATE TABLE t (a text DEFAULT 'x'::text);",
+            "CREATE TABLE t (a text DEFAULT 'x');",
+        ),
+        (
+            "CREATE TABLE t (a int, b int); ALTER TABLE t ADD CONSTRAINT c CHECK (((a > 0) AND (b > 0)));",
+            "CREATE TABLE t (a int, b int); ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0 AND b > 0);",
+        ),
+        (
+            "CREATE TABLE t (a text COLLATE pg_catalog.\"C\");",
+            "CREATE TABLE t (a text COLLATE \"C\");",
+        ),
+        (
+            "CREATE TYPE public.m AS ENUM ('a'); CREATE TABLE t (x public.m DEFAULT 'a'::public.m);",
+            "CREATE TYPE m AS ENUM ('a'); CREATE TABLE t (x m DEFAULT 'a');",
+        ),
+        (
+            "CREATE TABLE t (a text); CREATE INDEX i ON public.t USING btree (a) WITH (fillfactor='70') WHERE (a IS NOT NULL);",
+            "CREATE TABLE t (a text); CREATE INDEX i ON t (a) WITH (fillfactor = 70) WHERE a IS NOT NULL;",
+        ),
+        (
+            "CREATE TABLE t (id bigint NOT NULL); ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME public.t_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1);",
+            "CREATE TABLE t (id bigint GENERATED ALWAYS AS IDENTITY);",
+        ),
+        (
+            "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public; COMMENT ON EXTENSION pg_trgm IS 'trigrams';",
+            "CREATE EXTENSION pg_trgm;",
+        ),
+    ] {
+        let from =
+            catalog_from_sql(dumped, "dumped.sql").unwrap_or_else(|e| panic!("{dumped}: {e}"));
+        let to = catalog_from_sql(authored, "authored.sql")
+            .unwrap_or_else(|e| panic!("{authored}: {e}"));
+        let plan = plan(&from, &to, "dumped", "authored").expect("planning");
+        let statements = plan.statements();
+        assert!(
+            statements.is_empty(),
+            "{dumped}\n  vs {authored}\n  -> {statements:?}"
+        );
+    }
+}
+
+/// Arithmetic parentheses are significant and must survive normalisation:
+/// `(a + b) * 2` and `a + b * 2` are different expressions.
+#[test]
+fn significant_parentheses_are_kept() {
+    let grouped = catalog_from_sql(
+        "CREATE TABLE t (a int, b int, c int GENERATED ALWAYS AS ((a + b) * 2) STORED);",
+        "grouped.sql",
+    )
+    .expect("grouped");
+    let flat = catalog_from_sql(
+        "CREATE TABLE t (a int, b int, c int GENERATED ALWAYS AS (a + b * 2) STORED);",
+        "flat.sql",
+    )
+    .expect("flat");
+    let plan = plan(&grouped, &flat, "grouped", "flat").expect("planning");
+    assert!(
+        !plan.statements().is_empty(),
+        "the two expressions must differ"
+    );
 }
 
 /// `t.c` and `public.t.c` name the same column (COMMENT synopsis:

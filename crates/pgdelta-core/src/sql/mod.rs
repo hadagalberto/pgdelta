@@ -558,6 +558,16 @@ fn parse_statement(source: &str, index: usize, stmt: &StatementTokens) -> Result
     }
 }
 
+/// Drops a `pg_catalog.` or `public.` qualifier from a collation name:
+/// `pg_dump` writes `COLLATE pg_catalog."C"`, while the model (and
+/// introspection, which reads `pg_collation.collname`) stores `C`.
+pub(crate) fn unqualified_catalog_name(mut parts: Vec<String>) -> Vec<String> {
+    if parts.len() == 2 && matches!(parts[0].as_str(), "pg_catalog" | "public") {
+        parts.remove(0);
+    }
+    parts
+}
+
 /// `SELECT [pg_catalog.]set_config(...)` and `SELECT [pg_catalog.]setval(...)`
 /// as `pg_dump` writes them: the first sets a session parameter
 /// (`search_path` in every dump), the second sets a sequence's current
@@ -831,6 +841,19 @@ pub(crate) fn parse_sequence_options_paren(
             opts.cycle = Some(true);
         } else if cursor.eat_words2("NO", "CYCLE") {
             opts.cycle = Some(false);
+        } else if cursor.eat_words2("SEQUENCE", "NAME") {
+            // pg_dump writes the backing sequence's name for every identity
+            // column. The model does not track that name (PostgreSQL picks
+            // `<table>_<column>_seq` by default), so it is accepted and
+            // ignored like ownership.
+            if cursor.parse_object_name().is_none() {
+                return Err(Error::parse(
+                    source,
+                    index,
+                    "expected a sequence name after SEQUENCE NAME",
+                    text,
+                ));
+            }
         } else if cursor.at_word("SEQUENCE")
             || cursor.at_word("AS")
             || cursor.at_word("OWNED")
@@ -840,7 +863,7 @@ pub(crate) fn parse_sequence_options_paren(
             return Err(Error::unsupported(
                 source,
                 index,
-                "pgdelta does not model the SEQUENCE NAME / AS / OWNED BY / LOGGED / UNLOGGED identity options yet (they configure the backing sequence object)",
+                "pgdelta does not model the AS / OWNED BY / LOGGED / UNLOGGED identity options yet (they configure the backing sequence object)",
                 text,
             ));
         } else {

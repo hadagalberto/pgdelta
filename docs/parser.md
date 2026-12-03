@@ -149,8 +149,7 @@ ignoring them would make the generated migration wrong:
 * **Tables:** temporary and `UNLOGGED` tables, typed tables (`OF type`),
   table inheritance (`INHERITS`, `NO INHERIT` on `NOT NULL`/`CHECK`).
 * **Columns:** `VIRTUAL` generated columns (PostgreSQL 18; use `STORED`);
-  the identity options `SEQUENCE NAME`, `AS`, `OWNED BY`, `LOGGED` and
-  `UNLOGGED`; `SET NO MINVALUE` / `SET NO MAXVALUE` on an identity column
+  the identity options `AS`, `OWNED BY`, `LOGGED` and `UNLOGGED`; `SET NO MINVALUE` / `SET NO MAXVALUE` on an identity column
   (use an explicit value).
 * **Constraints:** PostgreSQL 18 `ENFORCED`/`NOT ENFORCED`, table-level
   `NOT NULL` constraints, `WITHOUT OVERLAPS` keys and `PERIOD` foreign keys;
@@ -175,13 +174,37 @@ Accepted and ignored, because they do not describe the schema:
 * what `pg_dump --schema-only` adds around the DDL: psql meta-commands
   such as `\restrict` / `\unrestrict` (pg_dump 17.6+ and 18),
   `SELECT pg_catalog.set_config(...)`, `SELECT pg_catalog.setval(...)`
-  and `ALTER ... OWNER TO` (ownership is not modelled; the object must
-  still exist);
+  `ALTER ... OWNER TO` (ownership is not modelled; the object must
+  still exist), `COMMENT ON EXTENSION` (the text belongs to the
+  extension) and the identity option `SEQUENCE NAME` (the backing
+  sequence's name is not modelled);
 * extension `VERSION` and `CASCADE` clauses (version state is managed with
   `ALTER EXTENSION UPDATE`).
 
 Renames are never guessed: a rename diffs as a drop plus a create unless an
 explicit `--rename` hint is given.
+
+### Deparsed spellings
+
+SQL files and live introspection share one expression normaliser, so the
+spelling PostgreSQL's deparser (and therefore `pg_dump`) uses compares
+equal to the spelling an author writes:
+
+* casts of bare literals are dropped (`'x'::text` is `'x'`,
+  `(0)::numeric` is `0`);
+* parentheses around a whole expression, around an atom, and around a
+  comparison or `AND` operand of a looser operator are dropped
+  (`CHECK ((a > 0))` is `CHECK (a > 0)`); arithmetic parentheses are kept;
+* `public.` and `pg_catalog.` qualifiers are dropped from type names,
+  collation names, range support functions and `nextval('public.s')`;
+* `WITH SCHEMA public` on an extension, quoted storage-parameter values
+  (`fillfactor='70'`) and an explicit default multirange name are the
+  same as leaving them out.
+
+View bodies are the exception: they are compared as text, so a view in a
+SQL file (or a `pg_dump` file, which qualifies every relation) differs
+from the same view read from a live database. Use `--shadow` to compare
+view bodies deparsed by the same server.
 
 ## Milestone 2: extended object coverage
 

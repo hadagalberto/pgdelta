@@ -326,6 +326,7 @@ pub(crate) fn parse_column_def(
                 text,
             ));
         };
+        let parts = super::unqualified_catalog_name(parts);
         out.collation = Some(parts.join("."));
     }
 

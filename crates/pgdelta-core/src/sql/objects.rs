@@ -2057,6 +2057,13 @@ pub(crate) fn parse_comment(
     if !cursor.eat_word("ON") {
         return Err(parse_err(source, index, "expected ON after COMMENT", text));
     }
+    // `pg_dump` writes the comment an extension's script set (`COMMENT ON
+    // EXTENSION plpgsql IS 'PL/pgSQL procedural language'`). The text
+    // belongs to the extension, like its objects, so it is accepted and
+    // ignored.
+    if cursor.at_word("EXTENSION") {
+        return Ok(ParsedStatement::SessionOp);
+    }
     let object = parse_comment_object(source, index, cursor, text)?;
     if !cursor.eat_word("IS") {
         return Err(parse_err(

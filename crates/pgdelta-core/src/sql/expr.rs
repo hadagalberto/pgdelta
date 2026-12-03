@@ -54,9 +54,149 @@ pub(crate) fn parse_expr_text(text: &str) -> Result<Expr> {
 }
 
 /// Captures raw expression text, lifts it and renders the normalised form.
+///
+/// SQL files and live introspection share this function, so an expression
+/// compares equal whichever source it came from: casts of bare literals
+/// are dropped (see [`strip_simple_casts`]) because PostgreSQL's deparser
+/// adds them (`pg_dump` and `pg_get_expr` write `'x'::text`) where the
+/// author wrote `'x'`.
 pub(crate) fn normalize_expr_text(text: &str) -> Result<String> {
-    let expr = parse_expr_text(text)?;
-    render_expr(&expr)
+    let mut expr = parse_expr_text(text)?;
+    // Parentheses around the whole expression never change its meaning;
+    // `pg_get_expr`/`pg_dump` write `CHECK ((a > 0))` for `CHECK (a > 0)`.
+    while let Expr::Nested(inner) = expr {
+        expr = *inner;
+    }
+    let mut rendered = strip_simple_casts(&render_expr(&expr)?);
+    // A `regclass` literal is resolved through `search_path`, and the
+    // deparser omits the ambient `public.`: `nextval('t_id_seq'::regclass)`
+    // live, `nextval('public.t_id_seq'::regclass)` in pg_dump output.
+    for function in ["nextval", "currval", "setval"] {
+        rendered = rendered.replace(
+            &format!("\"{function}\"('public."),
+            &format!("\"{function}\"('"),
+        );
+    }
+    Ok(rendered)
+}
+
+/// Drops parentheses around a binary-operator operand when they are
+/// redundant: around an atom (`(0)`, `(a)`, a function call), or around a
+/// comparison / `AND` / `OR` whose operator binds tighter than the parent
+/// (`(a > 0) AND (b > 0)`). Arithmetic and other operators share one band
+/// in [`binary_precedence`], so their parentheses are always kept.
+fn redundant_parens_removed<'a>(parent: &BinaryOperator, child: &'a Expr) -> &'a Expr {
+    let mut current = child;
+    while let Expr::Nested(inner) = current {
+        let removable = match inner.as_ref() {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::Function(_)
+            | Expr::Cast { .. }
+            | Expr::Nested(_) => true,
+            Expr::BinaryOp { op, .. } => {
+                let band = binary_precedence(op);
+                band <= 3 && band > binary_precedence(parent)
+            }
+            _ => false,
+        };
+        if !removable {
+            break;
+        }
+        current = inner;
+    }
+    current
+}
+
+/// PostgreSQL's deparser adds casts around bare literals (`score >= 0`
+/// becomes `score >= (0)::numeric`, `DEFAULT 'x'` becomes `'x'::text`). The
+/// SQL-file model keeps the literal as written, so drop casts whose operand
+/// is already a self-describing literal. Casts of columns or function calls
+/// are never removed.
+pub(crate) fn strip_simple_casts(text: &str) -> String {
+    let mut current = text.to_owned();
+    loop {
+        let next = strip_simple_casts_once(&current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+fn strip_simple_casts_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if text[index..].starts_with("CAST(")
+            && let Some((end, inner)) = parse_simple_cast(text, index)
+            && is_simple_literal(inner)
+        {
+            out.push_str(inner);
+            index = end;
+            continue;
+        }
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// Parses `CAST(<inner> AS <type>)` at `start`; returns the index just after
+/// the closing parenthesis and the inner text when the cast has the shape.
+fn parse_simple_cast(text: &str, start: usize) -> Option<(usize, &str)> {
+    let inner_start = start + "CAST(".len();
+    let mut depth = 1usize;
+    let mut split = None;
+    let mut end = None;
+    for (offset, ch) in text[inner_start..].char_indices() {
+        let absolute = inner_start + offset;
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(absolute);
+                    break;
+                }
+            }
+            'A' | 'a' if depth == 1 && text[absolute..].starts_with("AS ") => {
+                split = Some(absolute);
+            }
+            _ => {}
+        }
+    }
+    let split = split?;
+    let end = end?;
+    let inner = strip_parens(text[inner_start..split].trim());
+    Some((end + 1, inner))
+}
+
+fn strip_parens(mut text: &str) -> &str {
+    loop {
+        if text.starts_with('(') && text.ends_with(')') {
+            text = text[1..text.len() - 1].trim();
+        } else {
+            return text;
+        }
+    }
+}
+
+fn is_simple_literal(text: &str) -> bool {
+    let text = strip_parens(text);
+    if text.is_empty() {
+        return false;
+    }
+    text.starts_with('\'')
+        || text.starts_with('$')
+        || matches!(text, "true" | "false" | "null")
+        || text.parse::<f64>().is_ok()
+        || (text.starts_with('-') && text[1..].parse::<f64>().is_ok())
 }
 
 /// Operator precedence for re-parenthesisation, following the PostgreSQL
@@ -119,6 +259,8 @@ fn render_inner(expr: &Expr) -> Result<String> {
             }
         }
         Expr::BinaryOp { left, op, right } => {
+            let left = redundant_parens_removed(op, left);
+            let right = redundant_parens_removed(op, right);
             let l = render_inner(left)?;
             let r = render_inner(right)?;
             let lp = if needs_parens(op, left, false) {

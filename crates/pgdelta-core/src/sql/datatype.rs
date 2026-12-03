@@ -228,6 +228,11 @@ fn custom_canonical(name: &ObjectName, modifiers: &[String]) -> Result<String> {
             }
         }
     }
+    // `public` and `pg_catalog` are on every search path and `format_type`
+    // omits them, so `public.mood` (as pg_dump writes it) is `mood`.
+    if rendered.len() == 2 && matches!(rendered[0].as_str(), "public" | "pg_catalog") {
+        rendered.remove(0);
+    }
     let joined = rendered.join(".");
     let base = if rendered.len() == 1 {
         alias(&joined).unwrap_or(joined)

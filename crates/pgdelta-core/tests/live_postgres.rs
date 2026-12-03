@@ -738,12 +738,35 @@ async fn pg_dump_output_loads_and_matches_live() {
                 continue;
             }
         };
+        // Every difference, not just the first diverging collection: the
+        // plan between the two models lists them all.
+        let differences: Vec<String> = plan(&live, &parsed, "live", "pg_dump").map_or_else(
+            |error| vec![format!("planning failed: {error}")],
+            |plan| {
+                plan.statements()
+                    .into_iter()
+                    .map(|s| s.sql.clone())
+                    .collect()
+            },
+        );
         normalize_for_comparison(&mut live);
         normalize_for_comparison(&mut parsed);
+        // Known limitation (docs/IMPROVEMENTS-2026-12.md, item 3): view
+        // bodies are compared as text, and pg_dump runs with an empty
+        // search_path, so it qualifies every relation (`public.t`). Both
+        // sides are canonicalised like the parity test does, plus the
+        // qualifier; use `--shadow` to compare view bodies deparsed by the
+        // same server.
+        for view in live.views.values_mut().chain(parsed.views.values_mut()) {
+            view.query = view.query.replace("public.", "");
+        }
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             common::assert_equivalent(&live, &parsed, &context);
         })) {
-            failures.push(panic_message(&panic, &context));
+            failures.push(format!(
+                "{}\n    live -> pg_dump plan: {differences:?}",
+                panic_message(&panic, &context)
+            ));
         }
     }
     drop(client);

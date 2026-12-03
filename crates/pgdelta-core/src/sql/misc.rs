@@ -107,7 +107,11 @@ pub(crate) fn parse_create_extension(
                     text,
                 ));
             };
-            schema = Some(parts.join("."));
+            // `public` is the default schema and introspection reports it
+            // as "no schema clause", so `WITH SCHEMA public` (as pg_dump
+            // writes it) is the same extension as a bare CREATE EXTENSION.
+            let name = parts.join(".");
+            schema = (name != crate::model::PUBLIC_SCHEMA).then_some(name);
         } else if cursor.eat_word("VERSION") {
             // Accepted and ignored (version state is ALTER EXTENSION
             // UPDATE territory).

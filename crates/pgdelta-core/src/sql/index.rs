@@ -150,6 +150,16 @@ pub(crate) fn parse_create_index(
                 // capture_until_words stops at ',' or ')' at depth 0,
                 // leaving the cursor on the separator.
                 value = cursor.capture_until_words(&[]);
+                // Reloptions are stored as text (`fillfactor=70`), so the
+                // quoted spelling pg_dump writes (`fillfactor='70'`) is the
+                // same setting.
+                if value.len() >= 2
+                    && value.starts_with('\'')
+                    && value.ends_with('\'')
+                    && !value[1..value.len() - 1].contains('\'')
+                {
+                    value = value[1..value.len() - 1].to_string();
+                }
             }
             with.push((key, value));
             if cursor.eat_rparen() {

@@ -953,6 +953,7 @@ fn parse_set_type(
                 text,
             ));
         };
+        let parts = super::unqualified_catalog_name(parts);
         collation = Some(parts.join("."));
     }
     if cursor.eat_word("USING") {

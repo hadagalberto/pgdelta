@@ -125,13 +125,13 @@ jobs:
         env:
           PGDELTA_TEST_PGDUMP: /usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}
         run: cargo test --workspace -- --nocapture --test-threads=1
-      - name: Upload pg_dump outputs (PostgreSQL 17)
-        # Raw dumps of every case, used to refresh the offline fixture
-        # tests/fixtures/pg_dump_17_schema.sql.
-        if: always() && matrix.postgres == '17' && !matrix.tls
+      - name: Upload pg_dump outputs
+        # Raw dumps of every case on this server version; the PostgreSQL 17
+        # ones refresh the offline fixture tests/fixtures/pg_dump_17_schema.sql.
+        if: always() && !matrix.tls
         uses: actions/upload-artifact@v4
         with:
-          name: pg-dumps-17
+          name: pg-dumps-${{ matrix.postgres }}
           path: pg-dumps/
           if-no-files-found: warn
           retention-days: 14
