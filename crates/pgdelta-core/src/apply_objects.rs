@@ -720,8 +720,16 @@ fn apply_alter_type(
             (TypeAction::DropNotNull, PgTypeKind::Domain { constraints, .. }) => {
                 constraints.retain(|c| !matches!(c.kind, DomainConstraintKind::NotNull));
             }
-            (TypeAction::SetDefault { expr: e }, PgTypeKind::Domain { default, .. }) => {
-                *default = Some(e.clone());
+            (
+                TypeAction::SetDefault { expr },
+                PgTypeKind::Domain {
+                    base_type, default, ..
+                },
+            ) => {
+                *default = Some(
+                    crate::sql::expr::normalize_typed_default(expr, base_type)
+                        .unwrap_or_else(|_| expr.clone()),
+                );
             }
             (TypeAction::DropDefault, PgTypeKind::Domain { default, .. }) => {
                 *default = None;

@@ -24,6 +24,7 @@ the current implementation, cases, CLI documentation and CI. The earlier
 | A13 | Medium | CI and integration-test harness | CI omitted branch pushes outside main and manual dispatch. Test subprocesses lacked time and output bounds, the CLI assumed an unused TCP port, and the offline property suite used an implicit seed. | Run CI on all branch pushes and pull requests and allow manual dispatch. Bound captured subprocesses, use an in-process loopback fake, fix the property seed, and keep timings opt-in while running large-schema correctness checks by default. | Full workspace suite and the existing CI quality and scaling jobs |
 | A14 | Low | Both READMEs and `docs/` | Usage examples lacked a test tied to the Markdown, and several statements overstated TLS, shadow, or online behavior. | Execute the two CLI usage blocks from the READMEs with checked-in fixtures and a loopback fake. Compare the documented online excerpt with the emitted phases. Update the current implementation guides. | `readme_cli_examples_execute_from_both_languages` |
 | A15 | High | `plan.rs` | Line breaks in a source description could terminate a SQL header comment. | Escape carriage returns and line feeds in generated script headers. | `multiline_plan_descriptions_stay_inside_sql_comments` |
+| A16 | Medium | `sql/expr.rs`, `introspect.rs`, `source.rs`, `apply_objects.rs` | The A04 change left casts that PostgreSQL adds to `varchar(n)` defaults, numeric generation expressions, and text comparisons in table and domain checks. Equivalent live, shadow, and authored sources could produce spurious migrations. | Use the assignment type for defaults and the referenced column or domain base type for built-in operators. Preserve length-constrained casts and casts that change operator selection. | `postgres_deparsed_casts_match_authored_schema`, `context_does_not_erase_casts_that_change_the_result`, live and shadow parity cases 10, 20, 35 and 52 |
 
 The SQL regressions cite the PostgreSQL command references, lexical rules,
 or upstream naming algorithm in their test comments. The two new
@@ -92,6 +93,13 @@ The workspace suite ran with the PostgreSQL server settings unset.
 The two opt-in release timing checks also passed. Successful database
 connections, `pg_dump` convergence and PostgreSQL version gates require the
 configured CI matrix.
+
+In the CI follow-up, an in-process PostgreSQL 17.5 engine confirmed the
+`pg_get_expr` spellings for all four A16 cases. The CLI produced an empty
+migration for each comparison against the authored SQL. The offline
+regression tests cover those spellings and check that casts affecting
+division and length remain in the model. The full server and TLS matrix
+still runs in CI.
 
 ## References
 

@@ -2,9 +2,8 @@
 //!
 //! Column defaults, `CHECK` expressions, generated-column expressions
 //! and index predicates/expressions are captured as raw token ranges by
-//! pgdelta's own parsers, then re-parsed with sqlparser itself through
-//! the `SELECT <expr>` lift, and finally rendered back to a canonical,
-//! deterministic string by this module.
+//! pgdelta's own parsers, then re-parsed as a single expression with
+//! sqlparser and rendered back to a canonical string by this module.
 //!
 //! Normalisation guarantees:
 //!
@@ -20,6 +19,8 @@
 //!   documented operator precedence (PostgreSQL docs §4.1.6, "Operator
 //!   Precedence") so the rendered string re-parses to the identical tree.
 
+use std::collections::HashMap;
+
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, DataType, DuplicateTreatment, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
@@ -29,6 +30,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::error::Result;
+use crate::model::{Catalog, ConstraintKind, DomainConstraintKind, PgTypeKind};
 use crate::naming::quote_ident;
 
 /// Parses exactly one raw expression.
@@ -60,33 +62,106 @@ pub(crate) fn normalize_expr_text(text: &str) -> Result<String> {
 
 /// Defaults already have an assignment type. An unmodified cast of an
 /// untyped string literal to that same type is implicit in the assignment
-/// (PostgreSQL Type Conversion, Value Storage).
+/// (PostgreSQL Type Conversion, Value Storage). The target still enforces
+/// its length limit when the literal has an unbounded varchar cast. A
+/// varchar(n) cast can truncate the value before assignment.
 pub(crate) fn normalize_typed_default(text: &str, data_type: &str) -> Result<String> {
     normalize_expression(text, Some(data_type))
 }
 
 fn normalize_expression(text: &str, assignment_type: Option<&str>) -> Result<String> {
-    let mut expr = parse_expr_text(text)?;
+    let expr = parse_expr_text(text)?;
     // Parentheses around the whole expression never change its meaning;
     // `pg_get_expr`/`pg_dump` write `CHECK ((a > 0))` for `CHECK (a > 0)`.
-    while let Expr::Nested(inner) = expr {
-        expr = *inner;
-    }
-    // Typmods can distinguish explicit casts from assignment, such as a
-    // varchar(n) cast truncating a value that assignment would reject.
+    let expr = unnest(&expr);
     if let Expr::Cast {
         expr: inner,
         data_type,
         ..
-    } = &expr
+    } = expr
         && let Some(target) = assignment_type
-        && !target.contains('(')
-        && render_cast_type(data_type)? == target
+        && let cast_type = render_cast_type(data_type)?
+        && !cast_type.contains('(')
+        && (cast_type == target
+            || cast_type == "character varying" && has_typmod(target, "character varying"))
         && string_literal(inner).is_some()
     {
-        return render_inner(unnest(inner));
+        return render_inner(unnest(inner), &|_| None);
     }
-    render_expr(&expr)
+    render_inner(expr, &|_| None)
+}
+
+fn has_typmod(data_type: &str, base: &str) -> bool {
+    data_type
+        .strip_prefix(base)
+        .is_some_and(|suffix| suffix.starts_with('(') && suffix.ends_with(')'))
+}
+
+/// Resolve the small set of operator casts that need the types of referenced
+/// columns (or of VALUE in a domain check). Both sources run this after all
+/// columns and constraints are known, including forward column references.
+pub(crate) fn normalize_catalog_expressions(catalog: &mut Catalog) {
+    for table in catalog.tables.values_mut() {
+        let mut checks = table
+            .constraints
+            .iter_mut()
+            .filter_map(|constraint| match &mut constraint.kind {
+                ConstraintKind::Check { expr } if expr.contains("CAST(") => Some(expr),
+                _ => None,
+            })
+            .peekable();
+        if checks.peek().is_none()
+            && !table.columns.iter().any(|column| {
+                column
+                    .generated
+                    .as_ref()
+                    .is_some_and(|generated| generated.expr.contains("CAST("))
+            })
+        {
+            continue;
+        }
+        let mut types = HashMap::with_capacity(table.columns.len());
+        let mut generated = Vec::new();
+        for column in &mut table.columns {
+            types.insert(column.name.as_str(), column.data_type.as_str());
+            if let Some(generation) = &mut column.generated
+                && generation.expr.contains("CAST(")
+            {
+                generated.push(&mut generation.expr);
+            }
+        }
+        for expr in checks.chain(generated) {
+            normalize_operator_casts(expr, &|name| types.get(name).copied());
+        }
+    }
+    for pg_type in catalog.types.values_mut() {
+        if let PgTypeKind::Domain {
+            base_type,
+            constraints,
+            ..
+        } = &mut pg_type.kind
+        {
+            for constraint in constraints {
+                if let DomainConstraintKind::Check { expr } = &mut constraint.kind
+                    && expr.contains("CAST(")
+                {
+                    normalize_operator_casts(expr, &|name| {
+                        (name == "value").then_some(base_type.as_str())
+                    });
+                }
+            }
+        }
+    }
+}
+
+type IdentifierType<'a> = dyn Fn(&str) -> Option<&'a str> + 'a;
+
+fn normalize_operator_casts(expr: &mut String, identifier_type: &IdentifierType<'_>) {
+    if let Ok(parsed) = parse_expr_text(expr)
+        && let Ok(rendered) = render_inner(unnest(&parsed), identifier_type)
+    {
+        *expr = rendered;
+    }
 }
 
 fn unnest(mut expr: &Expr) -> &Expr {
@@ -106,25 +181,66 @@ fn string_literal(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// PostgreSQL deparses a comparison against a numeric column with
-/// a typed literal for zero. Keep the cast in other expression contexts,
-/// including arithmetic where it determines the result type.
-fn comparison_operand<'a>(op: &BinaryOperator, operand: &'a Expr, other: &Expr) -> &'a Expr {
+/// PostgreSQL's deparser makes some inferred operand types explicit. Use
+/// the other operand's type when removing casts that depend on operator
+/// resolution.
+fn operator_operand<'a>(
+    op: &BinaryOperator,
+    operand: &'a Expr,
+    other: &Expr,
+    identifier_type: &IdentifierType<'_>,
+) -> &'a Expr {
+    use BinaryOperator::{
+        Divide, Minus, Modulo, Multiply, PGRegexIMatch, PGRegexMatch, PGRegexNotIMatch,
+        PGRegexNotMatch, Plus,
+    };
     let operand = redundant_parens_removed(op, operand);
-    if binary_precedence(op) == 3
-        && matches!(
-            unnest(other),
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-        )
-        && let Expr::Cast {
-            expr, data_type, ..
-        } = unnest(operand)
-        && render_cast_type(data_type).is_ok_and(|name| name == "numeric")
-        && matches!(unnest(expr), Expr::Value(value) if matches!(&value.value, sqlparser::ast::Value::Number(number, _) if number == "0"))
-    {
-        return unnest(expr);
-    }
-    operand
+    let Expr::Cast {
+        expr, data_type, ..
+    } = operand
+    else {
+        return operand;
+    };
+    let other_type = match unnest(other) {
+        Expr::Identifier(ident) => {
+            identifier_type(&folded(&ident.value, ident.quote_style.is_some()))
+        }
+        Expr::CompoundIdentifier(_) => None,
+        _ => return operand,
+    };
+    let inner = unnest(expr);
+    let comparison = binary_precedence(op) == 3;
+    let redundant = match render_cast_type(data_type).as_deref() {
+        // For an unknown string and a known text operand, the text/text
+        // operator is an exact match (PostgreSQL Type Conversion, Operators).
+        Ok("text") if other_type == Some("text") => {
+            (comparison
+                || matches!(
+                    op,
+                    PGRegexMatch | PGRegexNotMatch | PGRegexIMatch | PGRegexNotIMatch
+                ))
+                && string_literal(inner).is_some()
+        }
+        // PostgreSQL coerces integers to numeric for mixed arithmetic or
+        // comparison (CREATE CAST). Against an integer column, removing
+        // the cast could instead select integer arithmetic, e.g. division.
+        Ok("numeric") => {
+            let Expr::Value(value) = inner else {
+                return operand;
+            };
+            let sqlparser::ast::Value::Number(number, _) = &value.value else {
+                return operand;
+            };
+            // Keep the existing zero-comparison spelling for expressions
+            // without column type information, such as index predicates.
+            (comparison && number == "0")
+                || (other_type.is_some_and(|ty| ty == "numeric" || has_typmod(ty, "numeric"))
+                    && (comparison || matches!(op, Plus | Minus | Multiply | Divide | Modulo))
+                    && number.parse::<i64>().is_ok())
+        }
+        _ => false,
+    };
+    if redundant { inner } else { operand }
 }
 
 /// Drops parentheses around a binary-operator operand when they are
@@ -187,12 +303,7 @@ fn needs_parens(parent: &BinaryOperator, child: &Expr, is_right: bool) -> bool {
     }
 }
 
-/// Renders an expression to its canonical pgdelta form.
-pub(crate) fn render_expr(expr: &Expr) -> Result<String> {
-    render_inner(expr)
-}
-
-fn render_inner(expr: &Expr) -> Result<String> {
+fn render_inner(expr: &Expr, identifier_type: &IdentifierType<'_>) -> Result<String> {
     match expr {
         Expr::Identifier(ident) => Ok(quote_ident(&folded(
             &ident.value,
@@ -205,7 +316,7 @@ fn render_inner(expr: &Expr) -> Result<String> {
             .join(".")),
         Expr::Value(v) => render_value(&v.value),
         Expr::UnaryOp { op, expr } => {
-            let inner = render_inner(expr)?;
+            let inner = render_inner(expr, identifier_type)?;
             match op {
                 UnaryOperator::Not => Ok(format!("not ({inner})")),
                 UnaryOperator::Minus => Ok(format!("-{inner}")),
@@ -217,11 +328,11 @@ fn render_inner(expr: &Expr) -> Result<String> {
         }
         Expr::BinaryOp { left, op, right } => {
             let (left, right) = (
-                comparison_operand(op, left, right),
-                comparison_operand(op, right, left),
+                operator_operand(op, left, right, identifier_type),
+                operator_operand(op, right, left, identifier_type),
             );
-            let l = render_inner(left)?;
-            let r = render_inner(right)?;
+            let l = render_inner(left, identifier_type)?;
+            let r = render_inner(right, identifier_type)?;
             let lp = if needs_parens(op, left, false) {
                 format!("({l})")
             } else {
@@ -236,7 +347,7 @@ fn render_inner(expr: &Expr) -> Result<String> {
             Ok(format!("{lp} {op_str} {rp}"))
         }
         Expr::Nested(inner) => {
-            let s = render_inner(inner)?;
+            let s = render_inner(inner, identifier_type)?;
             Ok(format!("({s})"))
         }
         Expr::Function(Function {
@@ -310,7 +421,7 @@ fn render_inner(expr: &Expr) -> Result<String> {
                             Some(text) => {
                                 render_string_literal(text.strip_prefix("public.").unwrap_or(text))
                             }
-                            None => render_inner(e)?,
+                            None => render_inner(e, identifier_type)?,
                         });
                     }
                     other => {
@@ -325,34 +436,34 @@ fn render_inner(expr: &Expr) -> Result<String> {
         Expr::Cast {
             expr, data_type, ..
         } => {
-            let inner = render_inner(expr)?;
+            let inner = render_inner(expr, identifier_type)?;
             let ty = render_cast_type(data_type)?;
             Ok(format!("CAST({inner} AS {ty})"))
         }
         Expr::IsDistinctFrom(left, right) => {
-            let l = render_inner(left)?;
-            let r = render_inner(right)?;
+            let l = render_inner(left, identifier_type)?;
+            let r = render_inner(right, identifier_type)?;
             Ok(format!("{l} is distinct from {r}"))
         }
         Expr::IsNotDistinctFrom(left, right) => {
-            let l = render_inner(left)?;
-            let r = render_inner(right)?;
+            let l = render_inner(left, identifier_type)?;
+            let r = render_inner(right, identifier_type)?;
             Ok(format!("{l} is not distinct from {r}"))
         }
         Expr::IsNull(inner) => {
-            let s = render_inner(inner)?;
+            let s = render_inner(inner, identifier_type)?;
             Ok(format!("{s} is null"))
         }
         Expr::IsNotNull(inner) => {
-            let s = render_inner(inner)?;
+            let s = render_inner(inner, identifier_type)?;
             Ok(format!("{s} is not null"))
         }
         Expr::IsTrue(inner) => {
-            let s = render_inner(inner)?;
+            let s = render_inner(inner, identifier_type)?;
             Ok(format!("{s} is true"))
         }
         Expr::IsFalse(inner) => {
-            let s = render_inner(inner)?;
+            let s = render_inner(inner, identifier_type)?;
             Ok(format!("{s} is false"))
         }
         Expr::Between {
@@ -362,9 +473,9 @@ fn render_inner(expr: &Expr) -> Result<String> {
             negated,
             ..
         } => {
-            let e = render_inner(expr)?;
-            let l = render_inner(low)?;
-            let h = render_inner(high)?;
+            let e = render_inner(expr, identifier_type)?;
+            let l = render_inner(low, identifier_type)?;
+            let h = render_inner(high, identifier_type)?;
             let neg = if *negated { "not " } else { "" };
             Ok(format!("{e} {neg}between {l} and {h}"))
         }
@@ -374,8 +485,11 @@ fn render_inner(expr: &Expr) -> Result<String> {
             negated,
             ..
         } => {
-            let e = render_inner(expr)?;
-            let items = list.iter().map(render_inner).collect::<Result<Vec<_>>>()?;
+            let e = render_inner(expr, identifier_type)?;
+            let items = list
+                .iter()
+                .map(|expr| render_inner(expr, identifier_type))
+                .collect::<Result<Vec<_>>>()?;
             let neg = if *negated { "not " } else { "" };
             Ok(format!("{e} {neg}in ({})", items.join(", ")))
         }
@@ -388,17 +502,17 @@ fn render_inner(expr: &Expr) -> Result<String> {
             let mut out = String::from("case");
             if let Some(operand) = operand {
                 out.push(' ');
-                out.push_str(&render_inner(operand)?);
+                out.push_str(&render_inner(operand, identifier_type)?);
             }
             for CaseWhen { condition, result } in conditions {
                 out.push_str(" when ");
-                out.push_str(&render_inner(condition)?);
+                out.push_str(&render_inner(condition, identifier_type)?);
                 out.push_str(" then ");
-                out.push_str(&render_inner(result)?);
+                out.push_str(&render_inner(result, identifier_type)?);
             }
             if let Some(els) = else_result {
                 out.push_str(" else ");
-                out.push_str(&render_inner(els)?);
+                out.push_str(&render_inner(els, identifier_type)?);
             }
             out.push_str(" end");
             Ok(out)

@@ -204,10 +204,14 @@ SQL files and live introspection share one expression normaliser, so the
 spelling PostgreSQL's deparser (and therefore `pg_dump`) uses compares
 equal to the spelling an author writes:
 
-* known deparser casts are normalised in context. For example, a text
-  default `'x'::text` compares to `'x'`, and a comparison of a column
-  against `(0)::numeric` compares to the same check with `0`. Casts
-  that change arithmetic, rounding, or the value of a literal are kept;
+* defaults use the assignment type. For example, `'x'::character varying`
+  and `'x'` are equivalent defaults for a `varchar(500)` column. An explicit
+  `varchar(n)` cast is retained because it can truncate a value before
+  assignment. In generated expressions and checks, the known type of the
+  other operand can make a cast redundant. For example, an integer literal
+  in arithmetic with a `numeric` column is already coerced to `numeric`.
+  This uses PostgreSQL's built-in operator rules. [Value storage](https://www.postgresql.org/docs/18/typeconv-query.html),
+  [operator resolution](https://www.postgresql.org/docs/18/typeconv-oper.html).
 * parentheses around a whole expression, around an atom, and around a
   comparison or `AND` operand of a looser operator are dropped
   (`CHECK ((a > 0))` is `CHECK (a > 0)`); arithmetic parentheses are kept;

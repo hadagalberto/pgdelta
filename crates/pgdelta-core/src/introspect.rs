@@ -121,6 +121,7 @@ pub async fn introspect(client: &Client) -> Result<Catalog> {
     introspect_policies(client, &mut catalog).await?;
     introspect_comments(client, &mut catalog).await?;
     introspect_grants(client, &mut catalog).await?;
+    crate::sql::expr::normalize_catalog_expressions(&mut catalog);
     Ok(catalog)
 }
 

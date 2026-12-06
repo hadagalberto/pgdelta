@@ -589,7 +589,9 @@ pub fn catalog_from_sql(sql_text: &str, source_name: &str) -> Result<Catalog> {
 /// (mirroring PostgreSQL's own rejections — see `docs/parser.md`).
 pub fn apply_sql_to(catalog: &mut Catalog, sql_text: &str, source_name: &str) -> Result<()> {
     let statements = sql::parse_source(source_name, sql_text)?;
-    apply_statements(catalog, source_name, &statements, 1)
+    apply_statements(catalog, source_name, &statements, 1)?;
+    sql::expr::normalize_catalog_expressions(catalog);
+    Ok(())
 }
 
 /// Splits SQL text into individual statement texts, stripping a leading

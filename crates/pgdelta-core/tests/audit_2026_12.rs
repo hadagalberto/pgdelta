@@ -306,6 +306,116 @@ fn expression_normalization_preserves_meaningful_casts_and_literal_text() {
 }
 
 #[test]
+fn postgres_deparsed_casts_match_authored_schema() {
+    // Value Storage applies the column's length limit after the implicit
+    // conversion of a string to varchar. Operator Type Resolution chooses
+    // text for the unknown string opposite a text operand. CREATE CAST
+    // explains why mixed integer/numeric arithmetic uses numeric.
+    // https://www.postgresql.org/docs/18/typeconv-query.html
+    // https://www.postgresql.org/docs/18/typeconv-oper.html
+    // https://www.postgresql.org/docs/18/sql-createcast.html
+    let authored = "CREATE TABLE t (
+        total numeric(10,2) GENERATED ALWAYS AS (amount * 3) STORED,
+        amount numeric(10,2),
+        note varchar(500) DEFAULT 'x',
+        label text,
+        CONSTRAINT valid CHECK (label <> '' AND amount >= 0)
+    );
+    CREATE INDEX positive_amounts ON t (amount) WHERE amount >= 0;
+    CREATE DOMAIN token AS text CHECK (VALUE ~ '^[a-z]+$');
+    CREATE DOMAIN tag AS varchar(8) DEFAULT 'tag';";
+    let deparsed = "CREATE TABLE t (
+        total numeric(10,2) GENERATED ALWAYS AS ((amount * (3)::numeric)) STORED,
+        amount numeric(10,2),
+        note varchar(500) DEFAULT 'x'::character varying,
+        label text,
+        CONSTRAINT valid CHECK ((label <> ''::text) AND (amount >= (0)::numeric))
+    );
+    CREATE INDEX positive_amounts ON t (amount) WHERE (amount >= (0)::numeric);
+    CREATE DOMAIN token AS text CHECK ((VALUE ~ '^[a-z]+$'::text));
+    CREATE DOMAIN tag AS varchar(8);
+    ALTER DOMAIN tag SET DEFAULT 'tag'::character varying;";
+
+    for sql in [authored, deparsed] {
+        let model = catalog_from_sql(sql, "casts.sql").unwrap();
+        let table = model.table("public", "t").unwrap();
+        assert_eq!(
+            table.column("note").unwrap().default.as_deref(),
+            Some("'x'")
+        );
+        assert_eq!(
+            table
+                .column("total")
+                .unwrap()
+                .generated
+                .as_ref()
+                .unwrap()
+                .expr,
+            "\"amount\" * 3"
+        );
+        assert_eq!(
+            table.constraint("valid").unwrap().kind,
+            pgdelta_core::ConstraintKind::Check {
+                expr: "\"label\" <> '' and \"amount\" >= 0".to_owned(),
+            }
+        );
+        let domain = &model.types[&("public".to_owned(), "token".to_owned())];
+        let pgdelta_core::PgTypeKind::Domain { constraints, .. } = &domain.kind else {
+            panic!("expected the token domain");
+        };
+        assert_eq!(
+            constraints[0].kind,
+            pgdelta_core::DomainConstraintKind::Check {
+                expr: "\"value\" ~ '^[a-z]+$'".to_owned(),
+            }
+        );
+        let tag = &model.types[&("public".to_owned(), "tag".to_owned())];
+        assert!(
+            matches!(&tag.kind, pgdelta_core::PgTypeKind::Domain { default: Some(default), .. } if default == "'tag'")
+        );
+    }
+
+    let authored = catalog_from_sql(authored, "authored.sql").unwrap();
+    let deparsed = catalog_from_sql(deparsed, "pg_dump.sql").unwrap();
+    assert!(
+        plan(&deparsed, &authored, "pg_dump", "authored")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn context_does_not_erase_casts_that_change_the_result() {
+    // Integral division truncates toward zero (3 / 2 is 1), while numeric
+    // division gives 1.5. An explicit varchar(2) cast truncates 'abc' to
+    // 'ab' before assignment, which would otherwise reject the long value.
+    // https://www.postgresql.org/docs/18/functions-math.html
+    // https://www.postgresql.org/docs/18/datatype-character.html
+    let model = catalog_from_sql(
+        "CREATE TABLE t (i integer,
+            result numeric GENERATED ALWAYS AS (i / 2::numeric) STORED,
+            note varchar(2) DEFAULT 'abc'::varchar(2));",
+        "meaningful-casts.sql",
+    )
+    .unwrap();
+    let table = model.table("public", "t").unwrap();
+    assert_eq!(
+        table
+            .column("result")
+            .unwrap()
+            .generated
+            .as_ref()
+            .unwrap()
+            .expr,
+        "\"i\" / CAST(2 AS numeric)"
+    );
+    assert_eq!(
+        table.column("note").unwrap().default.as_deref(),
+        Some("CAST('abc' AS character varying(2))")
+    );
+}
+
+#[test]
 fn large_invalid_sql_has_a_bounded_utf8_diagnostic() {
     // A tokenizer error can reference a large SQL source. The diagnostic
     // still needs the source location, but a bounded excerpt is enough.

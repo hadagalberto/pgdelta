@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - Preserve SQL literals and meaningful casts, accept the minimum `bigint`
   sequence value, and clip generated names on UTF-8 character boundaries.
+- Match authored defaults, generated expressions and checks to equivalent
+  PostgreSQL catalog expressions when the known types make a cast redundant.
 - Recreate dependent views in order when a function must be replaced. Keep
   child tables when detaching or moving partitions, and reject in-place
   partition-key changes that PostgreSQL cannot execute.
