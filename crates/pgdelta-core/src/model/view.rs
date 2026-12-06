@@ -11,6 +11,7 @@
 use serde::Serialize;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::collections::BTreeSet;
 
 /// A view's `WITH [CASCADED|LOCAL] CHECK OPTION` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -59,15 +60,7 @@ impl View {
     /// handled because the walk is linear over the token stream.
     #[must_use]
     pub fn referenced_relations(&self) -> Vec<(String, String)> {
-        let Ok(all_tokens) = Tokenizer::new(&PostgreSqlDialect {}, &self.query).tokenize() else {
-            return Vec::new();
-        };
-        // The tokenizer keeps whitespace tokens; the walk only cares about
-        // words and punctuation.
-        let tokens: Vec<Token> = all_tokens
-            .into_iter()
-            .filter(|token| !matches!(token, Token::Whitespace(_)))
-            .collect();
+        let tokens = self.query_tokens();
         let mut out = Vec::new();
         let mut i = 0;
         while i < tokens.len() {
@@ -102,6 +95,42 @@ impl View {
             }
         }
         out
+    }
+
+    /// Names of called routines. Argument types are resolved by PostgreSQL,
+    /// so the planner conservatively considers every overload of a name.
+    pub(crate) fn referenced_routines(&self) -> BTreeSet<(String, String)> {
+        let tokens = self.query_tokens();
+        let mut routines = BTreeSet::new();
+        let mut index = 0;
+        while index < tokens.len() {
+            let Some((parts, used)) = object_name_at(&tokens, index) else {
+                index += 1;
+                continue;
+            };
+            index += used;
+            if tokens.get(index) == Some(&Token::LParen) {
+                match parts.as_slice() {
+                    [name] => {
+                        routines.insert((crate::model::PUBLIC_SCHEMA.to_owned(), name.clone()));
+                    }
+                    [schema, name] => {
+                        routines.insert((schema.clone(), name.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        routines
+    }
+
+    fn query_tokens(&self) -> Vec<Token> {
+        Tokenizer::new(&PostgreSqlDialect {}, &self.query)
+            .tokenize()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect()
     }
 }
 

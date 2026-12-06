@@ -204,8 +204,10 @@ SQL files and live introspection share one expression normaliser, so the
 spelling PostgreSQL's deparser (and therefore `pg_dump`) uses compares
 equal to the spelling an author writes:
 
-* casts of bare literals are dropped (`'x'::text` is `'x'`,
-  `(0)::numeric` is `0`);
+* known deparser casts are normalised in context. For example, a text
+  default `'x'::text` compares to `'x'`, and a comparison of a column
+  against `(0)::numeric` compares to the same check with `0`. Casts
+  that change arithmetic, rounding, or the value of a literal are kept;
 * parentheses around a whole expression, around an atom, and around a
   comparison or `AND` operand of a looser operator are dropped
   (`CHECK ((a > 0))` is `CHECK (a > 0)`); arithmetic parentheses are kept;
@@ -310,13 +312,19 @@ without verifying the certificate, and `verify-ca` / `verify-full` verify it
 against `sslrootcert=<file.pem>` or, without one, the bundled Mozilla root
 store (`verify-full` also checks the host name). See `src/connection.rs`.
 
-`--shadow postgres://...` applies a SQL source statement-by-statement to a
-dedicated database (`pgdelta_shadow`) on that server: it is created on first
-use and emptied before every load (user schemas and non-default extensions
-are dropped). Because PostgreSQL performs its own expression
+`--shadow postgres://...` applies a SQL source statement by statement to a
+fresh database derived from PostgreSQL's `template0`. The database name
+starts with `pgdelta_shadow_`, and pgdelta drops it after introspection or
+an error. The supplied role must be allowed to create databases and execute
+the input SQL. Because PostgreSQL performs its own expression
 deparsing, name resolution and constraint inference, this is the most
 accurate SQL source mode. The integration tests assert that the shadow model
 equals the in-process SQL model for every snapshot case.
+
+PostgreSQL 13–18 support `ATTACH PARTITION` and `DETACH PARTITION`. pgdelta
+preserves the child table when the target keeps it. Changing the parent
+table's partition key or converting an ordinary table to a partitioned
+one requires an explicit table rebuild and data migration.
 
 The live tests (in `tests/live_postgres.rs`) require
 `PGDELTA_TEST_DATABASE_URL`; when it is unset they print a skip reason and

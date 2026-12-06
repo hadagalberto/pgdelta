@@ -1058,6 +1058,13 @@ fn apply_create_table(
     }
 
     validate_table_expressions(source, index, &columns, &constraints, "CREATE TABLE")?;
+    crate::apply_objects::validate_partition_keys(
+        source,
+        index,
+        &columns,
+        raw.partition.as_ref(),
+        "CREATE TABLE",
+    )?;
     imply_not_null(&mut columns, &constraints);
 
     catalog.tables.insert(
@@ -1231,7 +1238,14 @@ fn apply_alter_action(
         }
         AlterAction::SetDefault { column, expr } => {
             let table = table_mut(catalog, schema, table_name, source, index)?;
-            column_mut(table, column, source, index, "SET DEFAULT")?.default = Some(expr.clone());
+            let target = column_mut(table, column, source, index, "SET DEFAULT")?;
+            let default = if expr.starts_with("CAST(") {
+                crate::sql::expr::normalize_typed_default(expr, &target.data_type)
+                    .unwrap_or_else(|_| expr.clone())
+            } else {
+                expr.clone()
+            };
+            target.default = Some(default);
             Ok(())
         }
         AlterAction::DropDefault { column } => {

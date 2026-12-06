@@ -125,46 +125,69 @@ const SECRET_KEYWORDS: [&str; 5] = [
 /// `=` is not mistaken for a connection.
 #[must_use]
 pub fn is_keyword_value_connection(text: &str) -> bool {
+    keyword_value_settings(text).is_some_and(|settings| {
+        !settings.is_empty()
+            && settings
+                .iter()
+                .all(|(key, _, _)| LIBPQ_KEYWORDS.contains(key))
+    })
+}
+
+/// Yields each key, its raw value, and the original setting. The driver
+/// receives untouched settings, so spaces and escapes inside values survive.
+pub(crate) fn keyword_value_settings(text: &str) -> Option<Vec<(&str, &str, &str)>> {
     let bytes = text.as_bytes();
     let mut index = 0;
-    let mut settings = 0;
+    let mut settings = Vec::new();
     loop {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index == bytes.len() {
-            return settings > 0;
+            return Some(settings);
         }
         let keyword_start = index;
-        while index < bytes.len() && (bytes[index].is_ascii_lowercase() || bytes[index] == b'_') {
+        while index < bytes.len() && !bytes[index].is_ascii_whitespace() && bytes[index] != b'=' {
             index += 1;
         }
-        if !LIBPQ_KEYWORDS.contains(&&text[keyword_start..index]) {
-            return false;
+        if index == keyword_start {
+            return None;
         }
+        let keyword = &text[keyword_start..index];
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if bytes.get(index) != Some(&b'=') {
-            return false;
+            return None;
         }
         index += 1;
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
-        match value_end(bytes, index, false) {
-            Some(end) => index = end,
-            None => return false,
+        let end = value_end(bytes, index, false)?;
+        if end == index {
+            return None;
         }
-        settings += 1;
+        settings.push((keyword, &text[index..end], &text[keyword_start..end]));
+        index = end;
     }
 }
 
 /// The end of the value starting at `start`: a single-quoted value ends
 /// after its closing quote (`None` when it never closes); an unquoted value
-/// ends at whitespace, or for URL query values also at `&` or `#`.
+/// ends at whitespace. URI query values end only at `&`, matching the
+/// tokio-postgres URI parser.
 fn value_end(bytes: &[u8], start: usize, url_query: bool) -> Option<usize> {
     let mut index = start;
+    if url_query {
+        return Some(
+            start
+                + bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'&')
+                    .unwrap_or(bytes.len() - start),
+        );
+    }
     if bytes.get(index) == Some(&b'\'') {
         index += 1;
         while index < bytes.len() {
@@ -178,8 +201,7 @@ fn value_end(bytes: &[u8], start: usize, url_query: bool) -> Option<usize> {
     }
     while index < bytes.len() {
         match bytes[index] {
-            b'\\' if !url_query => index += 2,
-            b'&' | b'#' if url_query => break,
+            b'\\' => index += 2,
             byte if byte.is_ascii_whitespace() => break,
             _ => index += 1,
         }
@@ -221,7 +243,8 @@ fn value_end(bytes: &[u8], start: usize, url_query: bool) -> Option<usize> {
 /// ```
 #[must_use]
 pub fn redact(url: &str) -> String {
-    let userinfo_redacted = match url.split_once("://") {
+    let is_url = url.starts_with("postgres://") || url.starts_with("postgresql://");
+    let userinfo_redacted = match url.split_once("://").filter(|_| is_url) {
         Some((scheme, rest)) => match rest.split_once('@') {
             Some((userinfo, host)) => match userinfo.split_once(':') {
                 Some((user, _password)) => format!("{scheme}://{user}:***@{host}"),
@@ -231,11 +254,11 @@ pub fn redact(url: &str) -> String {
         },
         None => url.to_owned(),
     };
-    redact_secret_parameters(&userinfo_redacted, url.contains("://"))
+    redact_secret_parameters(&userinfo_redacted, is_url)
 }
 
 /// Redacts the value of every secret parameter, whether it is a URL query
-/// parameter (ends at `&` or `#`) or a libpq setting (ends at whitespace,
+/// parameter (ends at `&`) or a libpq setting (ends at whitespace,
 /// or at the closing quote of a quoted value).
 fn redact_secret_parameters(text: &str, url: bool) -> String {
     let bytes = text.as_bytes();
@@ -246,19 +269,39 @@ fn redact_secret_parameters(text: &str, url: bool) -> String {
         let boundary = index == 0
             || matches!(bytes[index - 1], b'?' | b'&')
             || bytes[index - 1].is_ascii_whitespace();
-        let keyword = if boundary {
-            SECRET_KEYWORDS.iter().find(|keyword| {
-                text.get(index..index + keyword.len())
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
-            })
+        let encoded_key_end = if url && index > 0 && matches!(bytes[index - 1], b'?' | b'&') {
+            let key_len = bytes[index..]
+                .iter()
+                .take_while(|&&byte| !matches!(byte, b'=' | b'&'))
+                .count();
+            let candidate = &text[index..index + key_len];
+            if candidate.contains('%')
+                && SECRET_KEYWORDS.iter().any(|key| {
+                    crate::connection::percent_decode(candidate).eq_ignore_ascii_case(key)
+                })
+            {
+                Some(index + key_len)
+            } else {
+                None
+            }
         } else {
             None
         };
-        let Some(keyword) = keyword else {
+        let keyword_end = if boundary && encoded_key_end.is_none() {
+            SECRET_KEYWORDS
+                .iter()
+                .find(|keyword| {
+                    text.get(index..index + keyword.len())
+                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
+                })
+                .map(|keyword| index + keyword.len())
+        } else {
+            encoded_key_end
+        };
+        let Some(mut cursor) = keyword_end else {
             index += 1;
             continue;
         };
-        let mut cursor = index + keyword.len();
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
@@ -391,8 +434,7 @@ pub async fn load_catalog_with_shadow_async(
 /// directly; the shadow URL is ignored for them.
 ///
 /// The shadow URL must point to a database whose role can `CREATE DATABASE`.
-/// A dedicated shadow database is created on first use and emptied before
-/// every load, so no state leaks between sources.
+/// Every load creates and drops its own temporary shadow database.
 ///
 /// # Errors
 ///
@@ -420,63 +462,95 @@ fn sql_dir_text(dir: &Path) -> Result<String> {
     Ok(full)
 }
 
-/// Name of the dedicated database used for shadow-mode loads. It is created
-/// on first use and emptied before every load, so no state leaks between
-/// sources without the cost of creating a database per source.
+/// Prefix of the temporary databases used for shadow-mode loads.
 pub const SHADOW_DATABASE: &str = "pgdelta_shadow";
 
-fn with_database(base: &str, database: &str) -> String {
-    if !base.contains("://") {
-        // libpq keyword/value: the last `dbname` setting wins.
-        return format!("{base} dbname={database}");
-    }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("postgres", base));
-    let (authority, tail) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, ""),
-    };
-    let query = tail.find('?').map_or("", |index| &tail[index..]);
-    format!("{scheme}://{authority}/{database}{query}")
+fn next_shadow_database() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let timestamp = now.as_nanos() as u64;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{SHADOW_DATABASE}_{pid:x}_{timestamp:x}_{id:x}")
 }
 
-/// Applies a SQL source to the dedicated shadow database, introspects it,
-/// and returns the model. The database is emptied before every load: user
-/// schemas (with all their objects) and non-default extensions are dropped.
+fn shadow_connection(
+    mut spec: crate::connection::ConnectionSpec,
+    database: &str,
+) -> crate::connection::ConnectionSpec {
+    // Override the parsed setting, including dbname in a URI query. A
+    // path rewrite would leave the query setting free to pick another DB.
+    spec.config.dbname(database);
+    spec
+}
+
+/// Executes SQL in a database created for this load alone. Never reuse a
+/// database just because its name matches the shadow prefix.
 async fn shadow_catalog(spec: &SourceSpec, shadow_url: &str) -> Result<Catalog> {
     let sql_text = match spec {
         SourceSpec::SqlFile(path) => read_file(path)?,
         SourceSpec::SqlDir(dir) => sql_dir_text(dir)?,
         SourceSpec::Postgres(url) => return introspect::catalog_from_url(url).await,
     };
-    let admin_url = shadow_url.to_owned();
-    let (admin, admin_driver) = introspect::connect(&admin_url).await?;
-    let check = format!("SELECT 1 FROM pg_database WHERE datname = '{SHADOW_DATABASE}'");
-    let exists = admin
-        .query_opt(&check, &[])
+    let statements = split_sql_statements(&sql_text)?;
+    let connection = crate::connection::parse_connection(shadow_url)?;
+    let (admin, admin_driver) =
+        introspect::connect_spec(&connection, format!("connecting to {}", redact(shadow_url)))
+            .await?;
+    let database = next_shadow_database();
+    let name = crate::naming::quote_ident(&database);
+    // PostgreSQL CREATE DATABASE: template0 is the clean template;
+    // implicit reuse of an existing database would be destructive.
+    // https://www.postgresql.org/docs/13/sql-createdatabase.html
+    let created = admin
+        .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .await;
+    let result = match created {
+        Ok(()) => shadow_introspect(spec, connection, &database, statements).await,
+        Err(inner) => {
+            admin_driver.abort();
+            return Err(Error::Database {
+                context: format!("creating shadow database {database}"),
+                inner,
+            });
+        }
+    };
+    // https://www.postgresql.org/docs/13/sql-dropdatabase.html
+    let cleanup = admin
+        .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await
         .map_err(|inner| Error::Database {
-            context: "checking for the shadow database".to_owned(),
+            context: format!("dropping shadow database {database}"),
             inner,
-        })?;
-    if exists.is_none() {
-        let create = format!("CREATE DATABASE \"{SHADOW_DATABASE}\"");
-        admin
-            .execute(&create, &[])
-            .await
-            .map_err(|inner| Error::Database {
-                context: format!("creating shadow database {SHADOW_DATABASE}"),
-                inner,
-            })?;
-    }
-    drop(admin);
+        });
     admin_driver.abort();
+    match (result, cleanup) {
+        (Ok(catalog), Ok(())) => Ok(catalog),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(Error::internal(format!("{error}; {cleanup}"))),
+    }
+}
 
-    let shadow_db_url = with_database(&admin_url, SHADOW_DATABASE);
+async fn shadow_introspect(
+    spec: &SourceSpec,
+    connection: crate::connection::ConnectionSpec,
+    database: &str,
+    statements: Vec<String>,
+) -> Result<Catalog> {
+    let connection = shadow_connection(connection, database);
+    let (client, driver) = introspect::connect_spec(
+        &connection,
+        format!("connecting to shadow database {database}"),
+    )
+    .await?;
     let description = spec.describe();
-    let (client, driver) = introspect::connect(&shadow_db_url).await?;
     let result = async {
-        reset_database(&client).await?;
-        for statement in split_sql_statements(&sql_text)? {
+        for statement in statements {
             client
                 .batch_execute(&statement)
                 .await
@@ -491,62 +565,6 @@ async fn shadow_catalog(spec: &SourceSpec, shadow_url: &str) -> Result<Catalog> 
     drop(client);
     driver.abort();
     result
-}
-
-/// Empties all user objects from a database. System schemas and `public`
-/// (which is recreated empty) are left in place.
-async fn reset_database(client: &tokio_postgres::Client) -> Result<()> {
-    let extensions = client
-        .query(
-            "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'",
-            &[],
-        )
-        .await
-        .map_err(|inner| Error::Database {
-            context: "listing shadow extensions".to_owned(),
-            inner,
-        })?;
-    for row in &extensions {
-        let name: String = row.get(0);
-        let sql = format!("DROP EXTENSION IF EXISTS \"{name}\" CASCADE");
-        client
-            .batch_execute(&sql)
-            .await
-            .map_err(|inner| Error::Database {
-                context: format!("dropping shadow extension {name}"),
-                inner,
-            })?;
-    }
-    let schemas = client
-        .query(
-            "SELECT nspname FROM pg_namespace \
-             WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'public') \
-               AND nspname NOT LIKE 'pg\\_%'",
-            &[],
-        )
-        .await
-        .map_err(|inner| Error::Database {
-            context: "listing shadow schemas".to_owned(),
-            inner,
-        })?;
-    for row in &schemas {
-        let name: String = row.get(0);
-        let sql = format!("DROP SCHEMA IF EXISTS \"{name}\" CASCADE");
-        client
-            .batch_execute(&sql)
-            .await
-            .map_err(|inner| Error::Database {
-                context: format!("dropping shadow schema {name}"),
-                inner,
-            })?;
-    }
-    client
-        .batch_execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public")
-        .await
-        .map_err(|inner| Error::Database {
-            context: "resetting the public schema".to_owned(),
-            inner,
-        })
 }
 
 /// Applies SQL text to a fresh catalog.
@@ -607,8 +625,8 @@ pub fn split_sql_statements(sql_text: &str) -> Result<Vec<String>> {
         });
     }
     Ok(statements
-        .iter()
-        .map(crate::sql::tokens::StatementTokens::text)
+        .into_iter()
+        .map(|statement| sql_text[statement.range].to_owned())
         .collect())
 }
 
@@ -657,7 +675,10 @@ fn collect_sql_files(dir: &Path) -> Result<Vec<PathBuf>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{SourceSpec, display_source, is_keyword_value_connection, redact, with_database};
+    use super::{
+        SourceSpec, display_source, is_keyword_value_connection, next_shadow_database, redact,
+        shadow_connection,
+    };
 
     /// Expected values are written by hand from the URI grammar libpq and
     /// tokio-postgres accept: `postgres://user:password@host/db?k=v`.
@@ -800,10 +821,10 @@ mod tests {
                 "host=db password='S3cret dbname=app",
                 "host=db password=***",
             ),
-            // In a URL query the value ends at `&` or `#`.
+            // tokio-postgres parses '#' as part of the parameter value.
             (
                 "postgres://db/app?password=S3cret#frag",
-                "postgres://db/app?password=***#frag",
+                "postgres://db/app?password=***",
             ),
             (
                 "postgres://db/app?sslpassword=S3&password=S4",
@@ -820,17 +841,31 @@ mod tests {
 
     #[test]
     fn shadow_database_is_selected_in_both_connection_forms() {
-        assert_eq!(
-            with_database(
-                "postgres://u@h:5432/postgres?sslmode=require",
-                "pgdelta_shadow"
-            ),
-            "postgres://u@h:5432/pgdelta_shadow?sslmode=require"
-        );
-        // libpq: a later setting of the same keyword overrides an earlier one.
-        assert_eq!(
-            with_database("host=h dbname=postgres", "pgdelta_shadow"),
-            "host=h dbname=postgres dbname=pgdelta_shadow"
-        );
+        use crate::connection::{TlsMode, parse_connection};
+
+        // libpq-connect documents dbname in both connection formats.
+        // A query dbname overrides the URI path; selecting the shadow
+        // database must override the effective setting, not the path.
+        for source in [
+            "postgres://u:synthetic@h:5432/postgres?dbname=other&sslmode=require",
+            "host=h user=u password=synthetic dbname=postgres dbname=other sslmode=require",
+        ] {
+            let initial = parse_connection(source).unwrap();
+            assert_eq!(initial.config.get_dbname(), Some("other"));
+            let shadow = shadow_connection(initial, "pgdelta_shadow_test");
+            assert_eq!(shadow.config.get_dbname(), Some("pgdelta_shadow_test"));
+            assert_eq!(shadow.mode, TlsMode::Require);
+        }
+    }
+
+    #[test]
+    fn each_shadow_load_has_a_distinct_database_name() {
+        // PostgreSQL identifiers fit in 63 bytes by default. Two
+        // consecutive loads cannot share a database name.
+        let first = next_shadow_database();
+        let second = next_shadow_database();
+        assert!(first.starts_with("pgdelta_shadow_"));
+        assert!(first.len() <= crate::naming::MAX_IDENTIFIER_BYTES);
+        assert_ne!(first, second);
     }
 }

@@ -495,20 +495,6 @@ pub(crate) fn apply_statement(
         ParsedStatement::Grant { grants, revoke } => {
             apply_grants(catalog, source, index, grants, *revoke)
         }
-        ParsedStatement::SetPartitioning { table, partition } => {
-            let (schema, name) = resolve(table);
-            let target = catalog.table_mut(&schema, &name).ok_or_else(|| {
-                invalid(
-                    source,
-                    index,
-                    format!("table {schema}.{name} does not exist"),
-                    "ALTER TABLE ... PARTITION BY",
-                )
-            })?;
-            validate_partition_keys(source, index, target, partition.as_ref(), "ALTER TABLE")?;
-            target.partition.clone_from(partition);
-            Ok(())
-        }
         ParsedStatement::AttachPartition {
             table,
             partition,
@@ -1204,10 +1190,10 @@ fn apply_grants(
     Ok(())
 }
 
-fn validate_partition_keys(
+pub(crate) fn validate_partition_keys(
     source: &str,
     index: usize,
-    table: &Table,
+    columns: &[crate::model::Column],
     partition: Option<&crate::model::Partitioning>,
     statement: &str,
 ) -> Result<()> {
@@ -1216,7 +1202,7 @@ fn validate_partition_keys(
     };
     for key in &partition.keys {
         if let crate::model::PartitionKey::Column(column) = key
-            && !table.columns.iter().any(|c| c.name == *column)
+            && !columns.iter().any(|c| c.name == *column)
         {
             return Err(invalid(
                 source,

@@ -57,9 +57,9 @@ Once releases are published, prebuilt binaries for Linux, Windows and macOS
 * **Schema filters**: `--schema` / `--exclude-schema` on `diff`, `apply` and
   `inspect`.
 * **Security**: TLS follows libpq's `sslmode` (`prefer` by default,
-  `require`, `verify-ca`, `verify-full`, `sslrootcert`); passwords are
-  redacted from every message, and `PGDELTA_FROM` / `PGDELTA_TO` keep URLs
-  out of `ps` output.
+  `require`, `verify-ca`, `verify-full`, `sslrootcert`). pgdelta redacts
+  recognized credential fields when it reports a connection string.
+  `PGDELTA_FROM` / `PGDELTA_TO` keep URLs out of process arguments.
 
 The table-driven cases in `crates/pgdelta-core/tests/cases` are checked
 against a live PostgreSQL 13–18 matrix: each generated migration is applied
@@ -72,9 +72,9 @@ PostgreSQL citations.
 
 ## Usage
 
-All SQL-file examples below use the runnable fixtures in `examples/basic/`.
-Their output was verified with the exact commands shown; the live-database
-examples additionally need a reachable server. `pgdelta` below is the
+The SQL-file examples below use `examples/basic/` and the synthetic
+`pg_dump` fixture. Both READMEs' commands are tested. Running the live
+examples against PostgreSQL requires a reachable server. `pgdelta` below is the
 installed binary; from a clone, `cargo run -p pgdelta --` works the same.
 
 ```sh
@@ -182,6 +182,10 @@ with `pgdelta diff` first. Each statement prints its time
 is rolled back and pgdelta exits 1; blocks committed before it stay applied,
 so running `apply` again plans only what is still missing.
 
+Each `--shadow` load creates and drops its own temporary database. The
+connection role needs `CREATE DATABASE`. Use SQL sources you trust with
+that role's permissions.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -235,8 +239,9 @@ PGDELTA_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:55432/postgres 
   cargo test --workspace -- --test-threads=1
 ```
 
-`cargo test --release -p pgdelta-core --test scaling -- --ignored` runs the
-release-only scaling checks (near-linear ingestion, a 3000-table diff).
+The scaling tests check large schemas in the default test run. Set
+`PGDELTA_TEST_TIMINGS=1` and run
+`cargo test --release -p pgdelta-core --test scaling` to check elapsed times.
 
 Line endings are LF (`.gitattributes`). The repository is not published to
 crates.io.

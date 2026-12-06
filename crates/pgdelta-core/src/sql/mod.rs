@@ -331,13 +331,6 @@ pub(crate) enum ParsedStatement {
         /// `REVOKE` rather than `GRANT`.
         revoke: bool,
     },
-    /// `ALTER TABLE ... PARTITION BY` (or `REMOVE PARTITIONING`).
-    SetPartitioning {
-        /// Table name parts.
-        table: Vec<String>,
-        /// New partitioning, `None` for `REMOVE PARTITIONING`.
-        partition: Option<crate::model::Partitioning>,
-    },
     /// `ALTER TABLE ... ATTACH/DETACH PARTITION`.
     AttachPartition {
         /// Parent table name parts.
@@ -932,12 +925,38 @@ pub(crate) fn normalize_sequence_options(
     let start = opts
         .start
         .unwrap_or(if ascending { minvalue } else { maxvalue });
+    let cache = opts.cache.unwrap_or(1);
+    // https://www.postgresql.org/docs/18/sql-createsequence.html
+    if minvalue < type_min || maxvalue > type_max || minvalue >= maxvalue {
+        return Err(Error::invalid(
+            source,
+            index,
+            format!("sequence bounds must be increasing and fit {data_type}"),
+            text,
+        ));
+    }
+    if !(minvalue..=maxvalue).contains(&start) {
+        return Err(Error::invalid(
+            source,
+            index,
+            "sequence START must be within its bounds",
+            text,
+        ));
+    }
+    if cache < 1 {
+        return Err(Error::invalid(
+            source,
+            index,
+            "sequence CACHE must be at least one",
+            text,
+        ));
+    }
     Ok(SequenceOptions {
         increment,
         minvalue,
         maxvalue,
         start,
-        cache: opts.cache.unwrap_or(1),
+        cache,
         cycle: opts.cycle.unwrap_or(false),
     })
 }

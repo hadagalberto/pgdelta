@@ -411,7 +411,11 @@ fn rand_bit(seed: &str) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn diff_a_a_is_empty(a in any_catalog()) {

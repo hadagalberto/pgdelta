@@ -70,9 +70,8 @@ weak-lock step runs in a later transaction than the strong-lock step.
    CONCURRENTLY`. Exempt, and kept in their transaction: indexes on
    partitioned tables (concurrent builds are unsupported there, so the
    standard build is still reported as a hazard) and indexes on a
-   materialized view created by the same plan (the view is created in the
-   transaction, so a concurrent build outside it would come too early, and
-   there is nothing to protect yet).
+   materialized view created by the same plan, where the index can be built
+   before the new view becomes visible to other sessions.
 
 Every transactional block starts with `SET LOCAL lock_timeout = '5s'` (or
 the `--lock-timeout` value), and the non-transactional section with a
@@ -94,7 +93,9 @@ human summary reports the hazards that remain so a reviewer can decide.
 tokenizer used for SQL sources and applies the exact same analyser. It is
 keyword-based and deliberately conservative: it does not execute or fully
 parse DDL, so it can inspect migrations pgdelta cannot model. String literals
-and comments are ignored. Type narrowing cannot be inferred from a single
+and comments are ignored. For `SET NOT NULL`, lint recognises a direct
+`CHECK (column IS NOT NULL)` on the same table. The check has to be valid
+and still present when the column changes. Type narrowing cannot be inferred from a single
 statement's text and is therefore only reported on generated plans, where
 the source and target models are both available.
 

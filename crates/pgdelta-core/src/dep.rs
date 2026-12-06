@@ -7,7 +7,7 @@
 //! key)` order, which makes the output deterministic; a cycle is an
 //! internal error (a planning bug), never a user condition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 
@@ -40,15 +40,6 @@ pub(crate) fn toposort<T>(nodes: Vec<PlanNode<T>>) -> Result<Vec<T>> {
         }
     }
 
-    // Pre-compute the deterministic seed order (rank, then key).
-    let mut seeded: Vec<usize> = (0..nodes.len()).collect();
-    seeded.sort_by(|&a, &b| {
-        nodes[a]
-            .rank
-            .cmp(&nodes[b].rank)
-            .then_with(|| nodes[a].key.cmp(&nodes[b].key))
-    });
-
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut remaining_deps: Vec<usize> = vec![0; nodes.len()];
     for node in &nodes {
@@ -65,25 +56,19 @@ pub(crate) fn toposort<T>(nodes: Vec<PlanNode<T>>) -> Result<Vec<T>> {
     }
 
     // Ready set ordered by (rank, key).
-    let key_of = |i: usize| (nodes[i].rank, nodes[i].key.clone());
-    let mut ready: Vec<usize> = seeded
-        .iter()
-        .copied()
+    let key_of = |i: usize| (nodes[i].rank, nodes[i].key.as_str(), i);
+    let mut ready: BTreeSet<_> = (0..nodes.len())
         .filter(|&i| remaining_deps[i] == 0)
+        .map(key_of)
         .collect();
-    ready.sort_by_key(|&i| key_of(i));
 
     let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
-    while let Some(i) = ready.first().copied() {
-        ready.remove(0);
+    while let Some((_, _, i)) = ready.pop_first() {
         order.push(i);
         for &dep in &dependents[i] {
             remaining_deps[dep] -= 1;
             if remaining_deps[dep] == 0 {
-                let position = ready
-                    .binary_search_by(|&probe| key_of(probe).cmp(&key_of(dep)))
-                    .unwrap_or_else(|pos| pos);
-                ready.insert(position, dep);
+                ready.insert(key_of(dep));
             }
         }
     }

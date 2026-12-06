@@ -26,58 +26,105 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
 
 use crate::error::Result;
 use crate::naming::quote_ident;
 
-/// Re-parses raw expression text through sqlparser's `SELECT <expr>` lift.
+/// Parses exactly one raw expression.
 pub(crate) fn parse_expr_text(text: &str) -> Result<Expr> {
-    let sql = format!("SELECT {text}");
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).map_err(|e| {
+    let invalid = |e: sqlparser::parser::ParserError| {
         crate::Error::Serialization(format!("internal expr lift failed for {text:?}: {e}"))
-    })?;
-    let expr = match statements.into_iter().next() {
-        Some(sqlparser::ast::Statement::Query(query)) => match *query.body {
-            sqlparser::ast::SetExpr::Select(select) => match select.projection.into_iter().next() {
-                Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) => Some(expr),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
     };
-    expr.ok_or_else(|| {
-        crate::Error::Serialization(format!(
-            "internal expr lift produced no expression for {text:?}"
-        ))
-    })
+    let mut parser = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(text)
+        .map_err(invalid)?;
+    let expr = parser.parse_expr().map_err(invalid)?;
+    let trailing = parser.peek_token();
+    if trailing.token != Token::EOF {
+        return parser
+            .expected("end of expression", trailing)
+            .map_err(invalid);
+    }
+    Ok(expr)
 }
 
 /// Captures raw expression text, lifts it and renders the normalised form.
 ///
 /// SQL files and live introspection share this function, so an expression
-/// compares equal whichever source it came from: casts of bare literals
-/// are dropped (see [`strip_simple_casts`]) because PostgreSQL's deparser
-/// adds them (`pg_dump` and `pg_get_expr` write `'x'::text`) where the
-/// author wrote `'x'`.
+/// compares equal whichever source it came from. Known deparser-only
+/// casts are normalised in their expression context.
 pub(crate) fn normalize_expr_text(text: &str) -> Result<String> {
+    normalize_expression(text, None)
+}
+
+/// Defaults already have an assignment type. An unmodified cast of an
+/// untyped string literal to that same type is implicit in the assignment
+/// (PostgreSQL Type Conversion, Value Storage).
+pub(crate) fn normalize_typed_default(text: &str, data_type: &str) -> Result<String> {
+    normalize_expression(text, Some(data_type))
+}
+
+fn normalize_expression(text: &str, assignment_type: Option<&str>) -> Result<String> {
     let mut expr = parse_expr_text(text)?;
     // Parentheses around the whole expression never change its meaning;
     // `pg_get_expr`/`pg_dump` write `CHECK ((a > 0))` for `CHECK (a > 0)`.
     while let Expr::Nested(inner) = expr {
         expr = *inner;
     }
-    let mut rendered = strip_simple_casts(&render_expr(&expr)?);
-    // A `regclass` literal is resolved through `search_path`, and the
-    // deparser omits the ambient `public.`: `nextval('t_id_seq'::regclass)`
-    // live, `nextval('public.t_id_seq'::regclass)` in pg_dump output.
-    for function in ["nextval", "currval", "setval"] {
-        rendered = rendered.replace(
-            &format!("\"{function}\"('public."),
-            &format!("\"{function}\"('"),
-        );
+    // Typmods can distinguish explicit casts from assignment, such as a
+    // varchar(n) cast truncating a value that assignment would reject.
+    if let Expr::Cast {
+        expr: inner,
+        data_type,
+        ..
+    } = &expr
+        && let Some(target) = assignment_type
+        && !target.contains('(')
+        && render_cast_type(data_type)? == target
+        && string_literal(inner).is_some()
+    {
+        return render_inner(unnest(inner));
     }
-    Ok(rendered)
+    render_expr(&expr)
+}
+
+fn unnest(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn string_literal(expr: &Expr) -> Option<&str> {
+    match unnest(expr) {
+        Expr::Value(value) => match &value.value {
+            sqlparser::ast::Value::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// PostgreSQL deparses a comparison against a numeric column with
+/// a typed literal for zero. Keep the cast in other expression contexts,
+/// including arithmetic where it determines the result type.
+fn comparison_operand<'a>(op: &BinaryOperator, operand: &'a Expr, other: &Expr) -> &'a Expr {
+    let operand = redundant_parens_removed(op, operand);
+    if binary_precedence(op) == 3
+        && matches!(
+            unnest(other),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        )
+        && let Expr::Cast {
+            expr, data_type, ..
+        } = unnest(operand)
+        && render_cast_type(data_type).is_ok_and(|name| name == "numeric")
+        && matches!(unnest(expr), Expr::Value(value) if matches!(&value.value, sqlparser::ast::Value::Number(number, _) if number == "0"))
+    {
+        return unnest(expr);
+    }
+    operand
 }
 
 /// Drops parentheses around a binary-operator operand when they are
@@ -107,96 +154,6 @@ fn redundant_parens_removed<'a>(parent: &BinaryOperator, child: &'a Expr) -> &'a
         current = inner;
     }
     current
-}
-
-/// PostgreSQL's deparser adds casts around bare literals (`score >= 0`
-/// becomes `score >= (0)::numeric`, `DEFAULT 'x'` becomes `'x'::text`). The
-/// SQL-file model keeps the literal as written, so drop casts whose operand
-/// is already a self-describing literal. Casts of columns or function calls
-/// are never removed.
-pub(crate) fn strip_simple_casts(text: &str) -> String {
-    let mut current = text.to_owned();
-    loop {
-        let next = strip_simple_casts_once(&current);
-        if next == current {
-            return current;
-        }
-        current = next;
-    }
-}
-
-fn strip_simple_casts_once(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if text[index..].starts_with("CAST(")
-            && let Some((end, inner)) = parse_simple_cast(text, index)
-            && is_simple_literal(inner)
-        {
-            out.push_str(inner);
-            index = end;
-            continue;
-        }
-        let Some(ch) = text[index..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-/// Parses `CAST(<inner> AS <type>)` at `start`; returns the index just after
-/// the closing parenthesis and the inner text when the cast has the shape.
-fn parse_simple_cast(text: &str, start: usize) -> Option<(usize, &str)> {
-    let inner_start = start + "CAST(".len();
-    let mut depth = 1usize;
-    let mut split = None;
-    let mut end = None;
-    for (offset, ch) in text[inner_start..].char_indices() {
-        let absolute = inner_start + offset;
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(absolute);
-                    break;
-                }
-            }
-            'A' | 'a' if depth == 1 && text[absolute..].starts_with("AS ") => {
-                split = Some(absolute);
-            }
-            _ => {}
-        }
-    }
-    let split = split?;
-    let end = end?;
-    let inner = strip_parens(text[inner_start..split].trim());
-    Some((end + 1, inner))
-}
-
-fn strip_parens(mut text: &str) -> &str {
-    loop {
-        if text.starts_with('(') && text.ends_with(')') {
-            text = text[1..text.len() - 1].trim();
-        } else {
-            return text;
-        }
-    }
-}
-
-fn is_simple_literal(text: &str) -> bool {
-    let text = strip_parens(text);
-    if text.is_empty() {
-        return false;
-    }
-    text.starts_with('\'')
-        || text.starts_with('$')
-        || matches!(text, "true" | "false" | "null")
-        || text.parse::<f64>().is_ok()
-        || (text.starts_with('-') && text[1..].parse::<f64>().is_ok())
 }
 
 /// Operator precedence for re-parenthesisation, following the PostgreSQL
@@ -259,8 +216,10 @@ fn render_inner(expr: &Expr) -> Result<String> {
             }
         }
         Expr::BinaryOp { left, op, right } => {
-            let left = redundant_parens_removed(op, left);
-            let right = redundant_parens_removed(op, right);
+            let (left, right) = (
+                comparison_operand(op, left, right),
+                comparison_operand(op, right, left),
+            );
             let l = render_inner(left)?;
             let r = render_inner(right)?;
             let lp = if needs_parens(op, left, false) {
@@ -337,10 +296,22 @@ fn render_inner(expr: &Expr) -> Result<String> {
             };
             let _ = parameters;
             let mut parts = Vec::new();
-            for arg in &args {
+            for (index, arg) in args.iter().enumerate() {
                 match arg {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                        parts.push(render_inner(e)?);
+                        let reference = (index == 0
+                            && matches!(
+                                name_rendered.as_str(),
+                                "\"nextval\"" | "\"currval\"" | "\"setval\""
+                            ))
+                        .then(|| sequence_reference(e))
+                        .flatten();
+                        parts.push(match reference {
+                            Some(text) => {
+                                render_string_literal(text.strip_prefix("public.").unwrap_or(text))
+                            }
+                            None => render_inner(e)?,
+                        });
                     }
                     other => {
                         return Err(crate::Error::Serialization(format!(
@@ -468,6 +439,23 @@ fn special_zero_arg_keyword(name: &sqlparser::ast::ObjectName) -> Option<&'stati
         "user" => Some("USER"),
         _ => None,
     }
+}
+
+/// Both SQL-source and deparsed sequence defaults use regclass.
+fn sequence_reference(expr: &Expr) -> Option<&str> {
+    if let Expr::Cast {
+        expr, data_type, ..
+    } = unnest(expr)
+        && render_cast_type(data_type).is_ok_and(|name| {
+            matches!(
+                name.trim_matches('"'),
+                "regclass" | "pg_catalog.regclass" | "pg_catalog\".\"regclass"
+            )
+        })
+    {
+        return string_literal(expr);
+    }
+    string_literal(expr)
 }
 
 fn render_object_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
