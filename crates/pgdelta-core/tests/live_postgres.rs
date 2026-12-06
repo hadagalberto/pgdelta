@@ -53,6 +53,9 @@ use tokio_postgres::Client;
 use pgdelta_core::introspect::introspect;
 use pgdelta_core::{SourceSpec, catalog_from_sql, load_catalog_with_shadow_async, plan};
 
+#[path = "../../test_support/process.rs"]
+mod process;
+
 /// Replaces the database name in a `postgres://` URL while preserving the
 /// authority and query string.
 fn with_database(base: &str, database: &str) -> String {
@@ -390,10 +393,8 @@ fn run_pg_dump(url: &str, context: &str, with_owners: bool) -> String {
     let command = template.replace("{url}", url).replace("{db}", database);
     let parts: Vec<&str> = command.split_whitespace().collect();
     assert!(!parts.is_empty(), "empty PGDELTA_TEST_PGDUMP command");
-    let output = Command::new(parts[0])
-        .args(&parts[1..])
-        .output()
-        .unwrap_or_else(|error| panic!("{context}: running {command:?}: {error}"));
+    let output = process::output(Command::new(parts[0]).args(&parts[1..]))
+        .unwrap_or_else(|error| panic!("{context}: running pg_dump: {error}"));
     assert!(
         output.status.success(),
         "{context}: pg_dump failed: {}",
@@ -582,7 +583,10 @@ async fn generated_migration_converges_on_live_postgres() {
     let (to_client, to_driver) = connect_test(&to_url).await;
 
     let mut failures = Vec::new();
-    for case in common::load_cases() {
+    let sequence_cases = common::sequence_boundary_cases()
+        .into_iter()
+        .map(|(case, _)| case);
+    for case in common::load_cases().into_iter().chain(sequence_cases) {
         if case.min_pg_version > major {
             eprintln!(
                 "SKIP: {} needs PostgreSQL {}+ (server is {major})",
@@ -833,7 +837,7 @@ async fn shadow_mode_matches_sql_file_model() {
         }
         println!("shadow {}", case.name);
         // Roles are cluster-wide, so creating them once here is enough for
-        // the shadow database that `load_catalog_with_shadow_async` reuses.
+        // each temporary database that `load_catalog_with_shadow_async` creates.
         ensure_roles(&admin, &case.to_sql).await;
         let dir = common::cases_root().join(&case.name);
         let spec = SourceSpec::SqlFile(dir.join("to.sql"));

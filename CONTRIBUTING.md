@@ -7,9 +7,8 @@ before a change that goes beyond it.
 
 * No stubs: no `todo!()`, `unimplemented!()`, ignored or placeholder tests,
   and no features that silently do nothing. Unsupported SQL must fail with a
-  source-located error. The one exception is `tests/scaling.rs`: its timing
-  checks are `#[ignore]` because they only mean something in release mode,
-  and the CI `scaling` job runs them with `--release -- --ignored`.
+  source-located error. The scaling tests check large schemas by default.
+  CI also checks release-mode timings with `PGDELTA_TEST_TIMINGS=1`.
 * Tests assert real behaviour with known-valid and known-invalid vectors.
   Never weaken or delete a test to make a change pass — fix the root cause.
 * Production rules must be backed by the official PostgreSQL documentation

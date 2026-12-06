@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +21,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -55,13 +56,14 @@ jobs:
     name: scaling (release timings)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: ingestion and diff scale near-linearly
-        # Timing tests are #[ignore]d: a debug build says nothing about the
-        # algorithm. Bounds: t(4000)/t(1000) < 6, 3000-table diff < 3 s.
-        run: cargo test --release -p pgdelta-core --test scaling -- --ignored --nocapture
+        # Bounds: t(4000)/t(1000) < 6, 3000-table diff < 3 s.
+        env:
+          PGDELTA_TEST_TIMINGS: '1'
+        run: cargo test --release -p pgdelta-core --test scaling -- --nocapture
 
   msrv:
     name: msrv (rust-version 1.88)
@@ -71,7 +73,7 @@ jobs:
       # warnings are checked by the quality job on stable.
       RUSTFLAGS: ''
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - name: check
@@ -108,7 +110,7 @@ jobs:
       PGDELTA_TEST_EXPECT_TLS: ${{ matrix.tls && '1' || '0' }}
       PGDELTA_TEST_DUMP_DIR: ${{ github.workspace }}/pg-dumps
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install pg_dump 18 (convergence oracle)
@@ -155,7 +157,7 @@ jobs:
         # Raw dumps of every case on this server version; the PostgreSQL 17
         # ones refresh the offline fixture tests/fixtures/pg_dump_17_schema.sql.
         if: always() && !matrix.tls
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pg-dumps-${{ matrix.postgres }}
           path: pg-dumps/

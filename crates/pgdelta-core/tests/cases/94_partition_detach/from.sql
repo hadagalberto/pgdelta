@@ -1,0 +1,2 @@
+CREATE TABLE parent (id integer) PARTITION BY RANGE (id);
+CREATE TABLE child PARTITION OF parent FOR VALUES FROM (1) TO (10);

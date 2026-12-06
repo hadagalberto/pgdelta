@@ -98,6 +98,78 @@ pub fn cases_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases")
 }
 
+/// PostgreSQL's CREATE SEQUENCE synopsis defines independent defaults for
+/// each direction and documented type ranges. The matrix covers implicit
+/// bounds, explicit endpoints and an interior START across all types,
+/// directions, cache sizes and cycle settings.
+///
+/// <https://www.postgresql.org/docs/18/sql-createsequence.html>
+/// <https://www.postgresql.org/docs/18/datatype-numeric.html#DATATYPE-INT>
+#[allow(dead_code)]
+pub fn sequence_boundary_cases() -> Vec<(Case, String)> {
+    let mut cases = Vec::new();
+    for (data_type, type_min, type_max) in [
+        ("smallint", -32_768_i64, 32_767_i64),
+        ("integer", -2_147_483_648, 2_147_483_647),
+        ("bigint", i64::MIN, i64::MAX),
+    ] {
+        for direction in [1, -1] {
+            let (default_min, default_max) = if direction > 0 {
+                (1, type_max)
+            } else {
+                (type_min, -1)
+            };
+            let boundary = |min, max| if direction > 0 { min } else { max };
+            let ranges = [
+                (
+                    default_min,
+                    default_max,
+                    boundary(default_min, default_max),
+                    "NO MINVALUE NO MAXVALUE".to_owned(),
+                ),
+                (
+                    type_min,
+                    type_max,
+                    boundary(type_min, type_max),
+                    format!("MINVALUE {type_min} MAXVALUE {type_max}"),
+                ),
+                (
+                    -11,
+                    17,
+                    3,
+                    "MINVALUE -11 MAXVALUE 17 START WITH 3".to_owned(),
+                ),
+            ];
+            for (range, (min, max, start, bounds)) in ranges.into_iter().enumerate() {
+                for (step, cache) in [(1, 1), (2, 3), (5, 7)] {
+                    let increment = step * direction;
+                    for (cycle_id, cycle) in ["NO CYCLE", "CYCLE"].into_iter().enumerate() {
+                        let name =
+                            format!("sequence_{data_type}_{direction}_{range}_{step}_{cycle_id}");
+                        let target = format!(
+                            "CREATE SEQUENCE s AS {data_type} INCREMENT BY {increment} {bounds} CACHE {cache} {cycle};"
+                        );
+                        let expected = format!(
+                            "CREATE SEQUENCE \"public\".\"s\" AS {data_type} INCREMENT BY {increment} MINVALUE {min} MAXVALUE {max} START WITH {start} CACHE {cache} {cycle};"
+                        );
+                        cases.push((
+                            Case {
+                                name,
+                                from_sql: String::new(),
+                                to_sql: target,
+                                min_pg_version: 13,
+                                options: PlanOptions::default(),
+                            },
+                            expected,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    cases
+}
+
 fn read_options(dir: &Path) -> PlanOptions {
     let file = dir.join("options.txt");
     let mut options = PlanOptions::default();

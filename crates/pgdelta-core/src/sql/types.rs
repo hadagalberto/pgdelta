@@ -166,14 +166,16 @@ pub(crate) fn parse_create_domain(
         if expr_text.trim().is_empty() {
             return fail(source, index, "expected a DEFAULT expression", text);
         }
-        Some(expr::normalize_expr_text(&expr_text).map_err(|e| {
-            Error::parse(
-                source,
-                index,
-                format!("invalid DEFAULT expression: {e}"),
-                text,
-            )
-        })?)
+        Some(
+            expr::normalize_typed_default(&expr_text, &base_type).map_err(|e| {
+                Error::parse(
+                    source,
+                    index,
+                    format!("invalid DEFAULT expression: {e}"),
+                    text,
+                )
+            })?,
+        )
     } else {
         None
     };

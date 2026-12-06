@@ -1,0 +1,4 @@
+CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS $$ SELECT 1::bigint $$;
+CREATE VIEW v AS SELECT f() AS n;
+CREATE VIEW a AS SELECT v.n FROM v;
+COMMENT ON VIEW v IS 'synthetic';

@@ -2632,8 +2632,7 @@ fn parse_bound(
     Ok((String::new(), false))
 }
 
-/// Parses `ALTER TABLE name {PARTITION BY | REMOVE PARTITIONING |
-/// ATTACH PARTITION | DETACH PARTITION} ...`, called right after the table
+/// Parses `ALTER TABLE name {ATTACH PARTITION | DETACH PARTITION} ...`, called right after the table
 /// name. Returns `Ok(None)` when the next action is an ordinary column or
 /// constraint action handled by `alter_table.rs`.
 pub(crate) fn parse_alter_partition_action(
@@ -2643,20 +2642,15 @@ pub(crate) fn parse_alter_partition_action(
     table: &[String],
     text: &str,
 ) -> Result<Option<ParsedStatement>> {
-    if cursor.at_word("PARTITION")
-        && matches!(cursor.peek_nth(1), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("BY"))
-    {
-        let partition = parse_partition_by(source, index, cursor, text)?;
-        return Ok(Some(ParsedStatement::SetPartitioning {
-            table: table.to_vec(),
-            partition: Some(partition),
-        }));
-    }
-    if cursor.eat_words2("REMOVE", "PARTITIONING") {
-        return Ok(Some(ParsedStatement::SetPartitioning {
-            table: table.to_vec(),
-            partition: None,
-        }));
+    // PostgreSQL 13–18 has no ALTER TABLE action for changing the parent
+    // partition key. See https://www.postgresql.org/docs/18/sql-altertable.html.
+    if cursor.eat_words2("PARTITION", "BY") || cursor.eat_words2("REMOVE", "PARTITIONING") {
+        return Err(crate::Error::unsupported(
+            source,
+            index,
+            "PostgreSQL cannot change table partitioning in place",
+            text,
+        ));
     }
     if cursor.eat_word("ATTACH") {
         if !cursor.eat_word("PARTITION") {

@@ -55,10 +55,17 @@ use crate::model::{
 pub async fn connect(url: &str) -> Result<(Client, JoinHandle<()>)> {
     let spec = crate::connection::parse_connection(url)?;
     let context = format!("connecting to {}", crate::source::redact(url));
+    connect_spec(&spec, context).await
+}
+
+pub(crate) async fn connect_spec(
+    spec: &crate::connection::ConnectionSpec,
+    context: String,
+) -> Result<(Client, JoinHandle<()>)> {
     if spec.mode == crate::connection::TlsMode::Disable {
         return connect_with(&spec.config, NoTls, context).await;
     }
-    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(crate::connection::tls_config(&spec)?);
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(crate::connection::tls_config(spec)?);
     connect_with(&spec.config, tls, context).await
 }
 
@@ -114,6 +121,7 @@ pub async fn introspect(client: &Client) -> Result<Catalog> {
     introspect_policies(client, &mut catalog).await?;
     introspect_comments(client, &mut catalog).await?;
     introspect_grants(client, &mut catalog).await?;
+    crate::sql::expr::normalize_catalog_expressions(&mut catalog);
     Ok(catalog)
 }
 
@@ -190,8 +198,11 @@ where
 /// of an expression spelling, and the convergence tests compare two live
 /// models (which use the same fallback).
 fn expr(text: &str) -> String {
-    crate::sql::expr::normalize_expr_text(text)
-        .unwrap_or_else(|_| crate::sql::expr::strip_simple_casts(text))
+    crate::sql::expr::normalize_expr_text(text).unwrap_or_else(|_| text.to_owned())
+}
+
+fn typed_default(text: &str, data_type: &str) -> String {
+    crate::sql::expr::normalize_typed_default(text, data_type).unwrap_or_else(|_| text.to_owned())
 }
 
 /// `format_type` already reports the canonical catalog spelling; running it
@@ -547,11 +558,15 @@ async fn introspect_columns(client: &Client, catalog: &mut Catalog) -> Result<Co
         } else {
             ColumnStorage::from_pg_char(&attstorage)
         };
+        let data_type = type_name(&data_type);
+        let column_default = default
+            .as_deref()
+            .map(|text| typed_default(text, &data_type));
         let column = Column {
             name,
-            data_type: type_name(&data_type),
+            data_type,
             not_null,
-            default: default.as_deref().map(expr),
+            default: column_default,
             generated: if generated == "s" {
                 // pg_get_expr wraps a generation expression in parentheses
                 // that are not part of the source's `AS (...)` clause.
@@ -1070,10 +1085,12 @@ async fn introspect_types(client: &Client, catalog: &mut Catalog) -> Result<()> 
                     });
                 }
                 domain_constraints.sort_by(|a, b| a.name.cmp(&b.name));
+                let base_type = type_name(&base_type);
+                let default = default.map(|text| typed_default(&text, &base_type));
                 PgTypeKind::Domain {
-                    base_type: type_name(&base_type),
+                    base_type,
                     collation: collation.filter(|c| c != "default" && c != "-" && c != "???"),
-                    default: default.map(|text| expr(&text)),
+                    default,
                     constraints: domain_constraints,
                 }
             }

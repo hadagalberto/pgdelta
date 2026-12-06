@@ -11,13 +11,18 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../test_support/process.rs"]
+mod process;
+
 /// A per-test scratch directory, removed when the test ends (also when it
 /// panics), so runs never leave fixtures behind in the temp directory.
 struct Work(tempfile::TempDir);
 
 impl Work {
     fn new() -> Self {
-        Work(tempfile::tempdir().expect("creating the hostile-input workspace"))
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&scratch).expect("creating target");
+        Work(tempfile::tempdir_in(scratch).expect("creating the hostile-input workspace"))
     }
 
     fn path(&self) -> PathBuf {
@@ -41,14 +46,57 @@ fn path_str(path: &Path) -> &str {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pgdelta"))
-        .args(args)
-        // --from/--to fall back to these; keep the tests independent of
-        // the caller's environment.
-        .env_remove("PGDELTA_FROM")
-        .env_remove("PGDELTA_TO")
-        .output()
-        .expect("running the pgdelta binary")
+    run_with_environment(args, &[])
+}
+
+fn run_with_environment(args: &[&str], environment: &[(&str, &str)]) -> Output {
+    // For database errors, a loopback fake accepts the connection and
+    // closes it before authentication. No test connects to a real server.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            stopped.recv_timeout(std::time::Duration::from_millis(5))
+        {
+            if listener.accept().is_ok() {
+                return;
+            }
+        }
+    });
+    let redirect = |arg: &str| {
+        arg.replace("127.0.0.1:1/", &format!("127.0.0.1:{port}/"))
+            .replace("port=1 ", &format!("port={port} "))
+            .replace("@host/", &format!("@127.0.0.1:{port}/"))
+            .replace(
+                "host=db.example port=5432",
+                &format!("host=127.0.0.1 port={port}"),
+            )
+    };
+    let args = args.iter().map(|arg| redirect(arg));
+    let result = process::output(
+        Command::new(env!("CARGO_BIN_EXE_pgdelta"))
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .args(args)
+            // --from/--to fall back to these; keep the tests independent of
+            // the caller's environment.
+            .env_remove("PGDELTA_FROM")
+            .env_remove("PGDELTA_TO")
+            .env_remove("PGPASSWORD")
+            .env(
+                "PGPASSFILE",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/absent-pgpass"),
+            )
+            .envs(
+                environment
+                    .iter()
+                    .map(|(key, value)| (key, redirect(value))),
+            ),
+    );
+    drop(done);
+    server.join().unwrap();
+    result.expect("running the pgdelta binary")
 }
 
 fn stderr(output: &Output) -> String {
@@ -354,8 +402,8 @@ fn fail_on_hazard_exit_code_two_is_stable_with_json_output() {
 
 /// Improvement plan item 1: building the rustls configuration used to
 /// panic (`Could not automatically determine the process-level
-/// CryptoProvider`) for every TLS mode. Port 1 refuses the TCP connection,
-/// so each mode must end as an ordinary operational error.
+/// CryptoProvider`) for every TLS mode. The loopback fake closes the
+/// connection, so each mode must end as an ordinary operational error.
 #[test]
 fn tls_sslmodes_fail_cleanly_without_panicking() {
     let work = Work::new();
@@ -395,7 +443,7 @@ fn connection_errors_never_print_the_password() {
 /// from the libpq manual (section 32.1.1.1: spaces around `=` are optional,
 /// a value with spaces is single-quoted, `\'` escapes a quote) and section
 /// 32.1.1.2 (URI userinfo, percent-encoding, `password` query parameter).
-/// Port 1 refuses the connection, so a recognised connection ends in a
+/// The loopback fake closes the connection, so a recognised connection ends in a
 /// "connecting" error; the secret marker `Zq9` must never appear.
 #[test]
 fn keyword_value_connection_strings_are_connections_and_never_leak() {
@@ -479,4 +527,174 @@ fn keyword_value_shadow_connection_never_leaks() {
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(1), "{err}");
     assert!(!err.contains("Zq9"), "password leaked: {err}");
+}
+
+#[test]
+fn readme_cli_examples_execute_from_both_languages() {
+    for readme in [
+        include_str!("../../../README.md"),
+        include_str!("../../../README.pt-BR.md"),
+    ] {
+        let work = Work::new();
+        let migration = work.path().join("migration.sql");
+        let ca = work.text("ca.pem", "not a certificate");
+        let usage = readme
+            .split("```sh\n")
+            .find(|block| {
+                block
+                    .split("```")
+                    .next()
+                    .unwrap()
+                    .contains("pgdelta diff --from")
+            })
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let commands = usage.replace("\\\n", " ");
+        let commands: Vec<_> = commands
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        assert_eq!(commands.len(), 15);
+        for line in commands {
+            let words = shell_words(line);
+            let binary = words.iter().position(|word| word == "pgdelta").unwrap();
+            let environment: Vec<_> = words[..binary]
+                .iter()
+                .map(|word| word.split_once('=').unwrap())
+                .collect();
+            let args: Vec<_> = words[binary + 1..]
+                .iter()
+                .map(|word| {
+                    if word == "migration.sql" {
+                        path_str(&migration).to_owned()
+                    } else {
+                        word.replace(
+                            "sslrootcert=ca.pem",
+                            &format!("sslrootcert={}", path_str(&ca)),
+                        )
+                    }
+                })
+                .collect();
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let output = run_with_environment(&args, &environment);
+            let errors = stderr(&output);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let live = !environment.is_empty() || line.contains("postgres://");
+            let expected = if live {
+                1
+            } else if args.contains(&"--fail-on-hazard") {
+                2
+            } else {
+                0
+            };
+            assert_eq!(output.status.code(), Some(expected), "{line}\n{errors}");
+            if live {
+                // The fake rejects before authentication. For verify-full
+                // the invalid PEM must be rejected before connecting.
+                assert!(
+                    errors.contains(if line.contains("verify-full") {
+                        "sslrootcert"
+                    } else {
+                        "connecting"
+                    }),
+                    "{errors}"
+                );
+            } else if args.contains(&"--output") {
+                // The old fixture has users; the new fixture has people.
+                let written = std::fs::read_to_string(&migration).unwrap();
+                assert!(written.contains("DROP TABLE \"public\".\"users\";"));
+                assert!(written.contains("CREATE TABLE \"public\".\"people\""));
+                assert_eq!(stdout, "");
+            } else if args.contains(&"--json") {
+                let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                assert!(json["summary"]["hazards"].as_u64().unwrap() > 0, "{line}");
+            } else if args[0] == "inspect" {
+                let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                let expected = if args[1].ends_with("old.sql") {
+                    "users"
+                } else {
+                    "transactions"
+                };
+                assert!(
+                    json["tables"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|table| table["name"] == expected),
+                    "{line}"
+                );
+            } else if args.contains(&"--online") {
+                let sample = readme
+                    .split_once("```sql\n")
+                    .unwrap()
+                    .1
+                    .split("```")
+                    .next()
+                    .unwrap();
+                let mut rest = stdout.as_str();
+                for fragment in sample.split("...").map(str::trim) {
+                    rest = rest
+                        .split_once(fragment)
+                        .unwrap_or_else(|| panic!("{fragment:?}: {stdout}"))
+                        .1;
+                }
+            } else if args.contains(&"--rename") {
+                assert!(stdout.contains("RENAME TO \"people\";"));
+                assert!(stdout.contains("RENAME COLUMN \"email\" TO \"contact\";"));
+            } else if args.contains(&"--lock-timeout") {
+                assert!(stdout.contains("SET LOCAL lock_timeout = '2s';"));
+                assert!(stdout.contains("SET LOCAL statement_timeout = '15min';"));
+            } else {
+                assert!(stdout.contains("DROP TABLE \"public\".\"users\";"));
+                assert!(errors.contains("drop-table"));
+            }
+        }
+    }
+}
+
+// Decode the quoting used in the documented commands without invoking a
+// shell. In particular, a quoted libpq password contains a literal space.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for ch in command.chars() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && (ch == '\'' || ch == '"') {
+            quote = Some(ch);
+        } else if quote.is_none() && ch.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    assert!(quote.is_none(), "unclosed quote in {command}");
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+#[test]
+fn help_hides_environment_connection_values() {
+    let output = run_with_environment(
+        &["diff", "--help"],
+        &[
+            ("PGDELTA_FROM", "postgres://u:synthetic-password@host/db"),
+            (
+                "PGDELTA_TO",
+                "host=db user=u password=another-synthetic-password",
+            ),
+        ],
+    );
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("PGDELTA_FROM") && help.contains("PGDELTA_TO"));
+    assert!(!help.contains("synthetic-password"), "{help}");
 }
