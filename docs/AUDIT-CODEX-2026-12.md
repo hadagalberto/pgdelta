@@ -98,8 +98,17 @@ In the CI follow-up, an in-process PostgreSQL 17.5 engine confirmed the
 `pg_get_expr` spellings for all four A16 cases. The CLI produced an empty
 migration for each comparison against the authored SQL. The offline
 regression tests cover those spellings and check that casts affecting
-division and length remain in the model. The full server and TLS matrix
-still runs in CI.
+division and length remain in the model.
+
+The audit commit `24a0602` failed all seven PostgreSQL jobs. The live parity
+logs reported differences in cases 10, 20, 35 and 52, and the shadow parity
+test failed on case 10. [Failed push run](https://github.com/hadagalberto/pgdelta/actions/runs/47673473198).
+
+Commit `0e76fa2` fixed A16. All 12 jobs passed in both the push and
+pull-request runs, including PostgreSQL 13–18, PostgreSQL 17 over TLS,
+the three OS quality jobs, the MSRV check and release-mode scaling.
+[Push run](https://github.com/hadagalberto/pgdelta/actions/runs/47674840132),
+[pull-request run](https://github.com/hadagalberto/pgdelta/actions/runs/47674846393).
 
 ## References
 
