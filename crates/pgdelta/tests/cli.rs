@@ -6,17 +6,29 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../../test_support/process.rs"]
+mod process;
+
+fn scratch() -> PathBuf {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
 fn temp_sql(name: &str, content: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("pgdelta-cli-{}-{name}.sql", std::process::id()));
+    let path = scratch().join(format!("pgdelta-cli-{}-{name}.sql", std::process::id()));
     std::fs::write(&path, content).unwrap();
     path
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pgdelta"))
-        .args(args)
-        .output()
-        .expect("running the pgdelta binary")
+    process::output(
+        Command::new(env!("CARGO_BIN_EXE_pgdelta"))
+            .env_remove("PGDELTA_FROM")
+            .env_remove("PGDELTA_TO")
+            .args(args),
+    )
+    .expect("running the pgdelta binary")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -168,7 +180,7 @@ fn always_color_emits_ansi_in_the_human_summary() {
 // before the summary), and the closed stderr must not crash the process.
 #[test]
 fn output_file_is_written_even_if_stderr_closes() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::tempdir_in(scratch()).unwrap();
     let from = dir.path().join("from.sql");
     let to = dir.path().join("to.sql");
     let out = dir.path().join("out.sql");
@@ -187,7 +199,7 @@ fn output_file_is_written_even_if_stderr_closes() {
         .spawn()
         .expect("spawning pgdelta");
     drop(child.stderr.take());
-    let status = child.wait().expect("waiting for pgdelta");
+    let status = process::wait(&mut child).expect("waiting for pgdelta");
 
     let script = std::fs::read_to_string(&out).expect("out.sql must exist");
     assert!(
@@ -202,7 +214,7 @@ fn output_file_is_written_even_if_stderr_closes() {
 // Two schemas change; only the selected one may appear in the plan.
 #[test]
 fn schema_filter_limits_the_plan() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::tempdir_in(scratch()).unwrap();
     let from = dir.path().join("from.sql");
     let to = dir.path().join("to.sql");
     std::fs::write(
@@ -265,7 +277,7 @@ fn schema_filter_limits_the_plan() {
 // refused before anything is planned or connected.
 #[test]
 fn apply_requires_a_live_from_database() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::tempdir_in(scratch()).unwrap();
     let file = dir.path().join("schema.sql");
     std::fs::write(&file, "CREATE TABLE t (id int);").unwrap();
     let path = file.to_string_lossy();

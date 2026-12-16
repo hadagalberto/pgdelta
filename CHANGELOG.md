@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed in the independent audit
+
+- Preserve SQL literals and meaningful casts, accept the minimum `bigint`
+  sequence value, and clip generated names on UTF-8 character boundaries.
+- Match authored defaults, generated expressions and checks to equivalent
+  PostgreSQL catalog expressions when the known types make a cast redundant.
+- Recreate dependent views in order when a function must be replaced. Keep
+  child tables when detaching or moving partitions, and reject in-place
+  partition-key changes that PostgreSQL cannot execute.
+- Require a current validated check on the same table before suppressing a
+  `SET NOT NULL` scan warning.
+- Parse libpq TLS options without changing quoted values, redact encoded
+  credential names, keep multiline source descriptions inside SQL
+  comments, and give every shadow load its own temporary database.
+
 The items of the December 2026 review, with their tests, are listed in
 [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
 

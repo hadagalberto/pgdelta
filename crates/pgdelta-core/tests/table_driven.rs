@@ -12,6 +12,22 @@ mod common;
 use insta::assert_snapshot;
 
 #[test]
+fn sequence_boundary_matrix_matches_postgresql_create_sequence() {
+    let cases = common::sequence_boundary_cases();
+    assert_eq!(cases.len(), 108);
+    for (case, expected) in cases {
+        let script = common::run_case(&case);
+        let statements = pgdelta_core::split_sql_statements(&script).unwrap();
+        assert_eq!(
+            statements,
+            ["BEGIN", expected.trim_end_matches(';'), "COMMIT"],
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
 fn every_case_snapshots_and_converges() {
     let cases = common::load_cases();
     assert!(

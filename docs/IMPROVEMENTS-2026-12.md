@@ -50,6 +50,7 @@ A second, independent review confirmed three findings in the work above.
 * **View bodies (item 3)** are compared as normalised text. A `pg_dump` of a
   view can spell the query differently from the authored SQL; use
   `--shadow` to let PostgreSQL deparse both sides.
-* **Recreated functions (item 5a)** are dropped and created again; views
-  that depend on the function are not recreated with it, so `DROP FUNCTION`
-  fails while one exists. The `drop-routine` hazard says so.
+* **Recreated functions (item 5a)** are dropped and created again. The
+  [independent audit](AUDIT-CODEX-2026-12.md) added recreation of views
+  with recognized calls and their dependent views. Other function
+  dependencies can still block `DROP FUNCTION`.

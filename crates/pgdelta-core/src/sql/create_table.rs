@@ -393,9 +393,11 @@ fn parse_column_constraint(
     }
     if cursor.eat_word("DEFAULT") {
         let expr_text = cursor.capture_until_words(EXPR_BOUNDARIES);
-        out.default = Some(super::expr::normalize_expr_text(&expr_text).map_err(|e| {
-            Error::parse(source, index, format!("bad DEFAULT expression: {e}"), text)
-        })?);
+        out.default = Some(
+            super::expr::normalize_typed_default(&expr_text, &out.data_type).map_err(|e| {
+                Error::parse(source, index, format!("bad DEFAULT expression: {e}"), text)
+            })?,
+        );
         return Ok(());
     }
     if cursor.at_word("GENERATED") {

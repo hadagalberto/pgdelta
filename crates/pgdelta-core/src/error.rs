@@ -90,8 +90,8 @@ impl Error {
         Error::Parse {
             origin: origin.to_owned(),
             index,
-            message: message.to_string(),
-            statement: statement.to_owned(),
+            message: diagnostic_excerpt(&message.to_string()),
+            statement: diagnostic_excerpt(statement),
         }
     }
 
@@ -106,8 +106,8 @@ impl Error {
         Error::Unsupported {
             origin: origin.to_owned(),
             index,
-            message: message.to_string(),
-            statement: statement.to_owned(),
+            message: diagnostic_excerpt(&message.to_string()),
+            statement: diagnostic_excerpt(statement),
         }
     }
 
@@ -122,8 +122,8 @@ impl Error {
         Error::Invalid {
             origin: origin.to_owned(),
             index,
-            message: message.to_string(),
-            statement: statement.to_owned(),
+            message: diagnostic_excerpt(&message.to_string()),
+            statement: diagnostic_excerpt(statement),
         }
     }
 
@@ -132,5 +132,18 @@ impl Error {
         Error::Internal {
             message: message.to_string(),
         }
+    }
+}
+
+fn diagnostic_excerpt(text: &str) -> String {
+    const MAX_EXCERPT_BYTES: usize = 512;
+    if text.len() <= MAX_EXCERPT_BYTES {
+        text.to_owned()
+    } else {
+        let end = (0..=MAX_EXCERPT_BYTES)
+            .rev()
+            .find(|&index| text.is_char_boundary(index))
+            .unwrap_or(0);
+        format!("{}…", &text[..end])
     }
 }

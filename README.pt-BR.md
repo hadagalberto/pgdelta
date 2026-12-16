@@ -61,9 +61,10 @@ macOS (com `SHA256SUMS`) serão anexados a cada release do GitHub.
 * **Filtros de schema**: `--schema` / `--exclude-schema` em `diff`, `apply`
   e `inspect`.
 * **Segurança de conexão**: o TLS segue o `sslmode` da libpq (`prefer` por
-  padrão, `require`, `verify-ca`, `verify-full`, `sslrootcert`); senhas são
-  ocultadas de todas as mensagens, e `PGDELTA_FROM` / `PGDELTA_TO` mantêm as
-  URLs fora da saída do `ps`.
+  padrão, `require`, `verify-ca`, `verify-full`, `sslrootcert`). O pgdelta
+  oculta os campos de credenciais reconhecidos ao exibir uma string de
+  conexão. `PGDELTA_FROM` / `PGDELTA_TO` mantêm as URLs fora dos argumentos
+  do processo.
 
 Os casos em `crates/pgdelta-core/tests/cases` são verificados contra uma
 matriz PostgreSQL 13–18 ao vivo: cada migração gerada é aplicada e o
@@ -77,9 +78,9 @@ segurança e suas citações oficiais do PostgreSQL.
 
 ## Uso
 
-Todos os exemplos com arquivos SQL abaixo usam as fixtures executáveis em
-`examples/basic/`. A saída de cada comando foi verificada exatamente como
-mostrada; os exemplos com `postgres://` também exigem um servidor acessível.
+Os exemplos com arquivos SQL usam `examples/basic/` e a fixture sintética
+do `pg_dump`. Os comandos dos dois READMEs são testados. Para executar os
+exemplos com PostgreSQL, é preciso ter acesso a um servidor.
 `pgdelta` abaixo é o binário instalado; num clone, `cargo run -p pgdelta --`
 funciona da mesma forma.
 
@@ -189,6 +190,10 @@ passado, então revise-o antes com `pgdelta diff`. Cada comando mostra seu tempo
 rollback e o pgdelta sai com código 1; os blocos confirmados antes continuam
 aplicados, então rodar `apply` de novo planeja apenas o que falta.
 
+Cada leitura com `--shadow` cria e remove seu próprio banco temporário.
+A role da conexão precisa da permissão `CREATE DATABASE`. Use fontes SQL
+confiáveis para as permissões dessa role.
+
 ### Códigos de saída
 
 | Código | Significado |
@@ -234,9 +239,9 @@ roda `pg_dump --schema-only`. `PGDELTA_TEST_PGDUMP` muda o comando, por
 exemplo `/usr/lib/postgresql/18/bin/pg_dump --schema-only --no-owner {url}`. Sem a variável, eles imprimem o motivo da
 ignoração e retornam; a CI roda a matriz `postgres:13` … `postgres:18`.
 
-`cargo test --release -p pgdelta-core --test scaling -- --ignored` roda as
-verificações de escala, só em release (ingestão quase linear, diff de 3000
-tabelas).
+Os testes de escala verificam esquemas grandes na execução padrão. Para
+medir os tempos, defina `PGDELTA_TEST_TIMINGS=1` e execute
+`cargo test --release -p pgdelta-core --test scaling`.
 
 Fim de linha LF (`.gitattributes`). O repositório não é publicado no
 crates.io.

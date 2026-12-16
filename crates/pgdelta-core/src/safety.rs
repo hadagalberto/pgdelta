@@ -150,56 +150,42 @@ impl<'a> StatementInput<'a> {
 /// lowercased and whitespace collapsed. Quoted identifier *contents* are
 /// preserved so names can be recovered by the helpers below.
 fn normalize(sql: &str) -> String {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
+    use sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    use std::fmt::Write as _;
+
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(sql.len());
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
                 }
             }
-            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
-                out.push(' ');
-            }
-            '\'' => {
-                // String literals are data, not SQL keywords. Collapse them
-                // to a placeholder so a comment like 'DROP TABLE x' cannot
-                // produce a false hazard.
+            Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::HexStringLiteral(_) => {
                 if !out.ends_with(' ') {
                     out.push(' ');
                 }
                 out.push('_');
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\'' {
-                        i += 1;
-                        if i < chars.len() && chars[i] == '\'' {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
             }
-            c if c.is_whitespace() => {
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
-                i += 1;
+            Token::Word(word) if word.quote_style.is_none() => {
+                out.push_str(&word.value.to_ascii_lowercase());
             }
-            c => {
-                out.push(c.to_ascii_lowercase());
-                i += 1;
+            Token::Word(word) if word.quote_style == Some('"') => {
+                out.push_str(&crate::naming::quote_ident(&word.value));
+            }
+            other => {
+                let _ = write!(out, "{other}");
             }
         }
     }
@@ -250,25 +236,78 @@ fn is_foreign_key(normalized: &str) -> bool {
     normalized.contains("foreign key")
 }
 
-/// Column of a `CHECK (col IS NOT NULL)` clause, if that is the check.
-fn not_null_check_column(normalized: &str) -> Option<String> {
-    let rest = normalized
-        .split_once("check (")
-        .or_else(|| normalized.split_once("check("))?
-        .1;
-    let (column, _) = rest.split_once(" is not null")?;
-    Some(bare_name(column.trim()))
+fn sql_tokens(sql: &str) -> Option<Vec<sqlparser::tokenizer::Token>> {
+    use sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    Some(
+        Tokenizer::new(&PostgreSqlDialect {}, sql)
+            .tokenize()
+            .ok()?
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect(),
+    )
 }
+
+fn identifier(token: &str) -> Option<String> {
+    crate::sql::tokens::Cursor::new(&sql_tokens(token)?).parse_ident()
+}
+
+fn table_identity(normalized: &str) -> Option<(String, String)> {
+    let tokens = sql_tokens(&token_after(normalized, "alter table ")?)?;
+    match crate::sql::tokens::Cursor::new(&tokens)
+        .parse_object_name()?
+        .as_slice()
+    {
+        [table] => Some((crate::model::PUBLIC_SCHEMA.to_owned(), table.clone())),
+        [schema, table] => Some((schema.clone(), table.clone())),
+        _ => None,
+    }
+}
+
+/// A direct CHECK on this column proves non-nullness. Textual prefixes
+/// such as `col IS NOT NULL OR true` don't prove anything.
+fn not_null_check_column(sql: &str) -> Option<String> {
+    use crate::sql::tokens::Cursor;
+    use sqlparser::tokenizer::Token;
+    let tokens = sql_tokens(sql)?;
+    let mut cursor = Cursor::new(&tokens);
+    if !cursor.eat_words2("ALTER", "TABLE") {
+        return None;
+    }
+    cursor.parse_object_name()?;
+    if !cursor.eat_words2("ADD", "CONSTRAINT") {
+        return None;
+    }
+    cursor.parse_ident()?;
+    if !cursor.eat_word("CHECK") || !cursor.eat_lparen() {
+        return None;
+    }
+    let column = cursor.parse_ident()?;
+    if !cursor.eat_words(&["IS", "NOT", "NULL"]) || !cursor.eat_rparen() {
+        return None;
+    }
+    cursor.eat_words2("NOT", "VALID");
+    if cursor.peek() == Some(&Token::SemiColon) {
+        cursor.next();
+    }
+    cursor.is_empty().then_some(column)
+}
+
+type ConstraintKey = ((String, String), String);
+type Checks = BTreeMap<ConstraintKey, (String, bool)>;
 
 #[derive(Default)]
 struct ScriptState {
     inside_transaction: bool,
-    /// Constraint name -> (table, optional `IS NOT NULL` column).
-    add_checks: BTreeMap<(String, String), (String, Option<String>)>,
-    validated_not_null: BTreeSet<(String, String)>,
+    /// A qualified table and constraint name identify each proof.
+    checks: Checks,
+    before_transaction: Option<Checks>,
     /// `(table, constraint)` added `NOT VALID` in the current transaction
     /// block; cleared at every block boundary.
-    not_valid_in_block: BTreeSet<(String, String)>,
+    not_valid_in_block: BTreeSet<ConstraintKey>,
 }
 
 /// Analyses a sequence of statements, returning hazards per statement.
@@ -288,22 +327,47 @@ pub fn analyze_statements(inputs: &[StatementInput<'_>]) -> Vec<Vec<Hazard>> {
         if input.block_start {
             state.not_valid_in_block.clear();
         }
-        let hazards = analyze_one(&normalized, transactional, &mut state);
+        let hazards = analyze_one(input.sql, &normalized, transactional, &mut state);
         if input.transactional.is_none() {
-            if starts_with_word(&normalized, "begin") {
-                state.inside_transaction = true;
-                state.not_valid_in_block.clear();
-            } else if starts_with_word(&normalized, "commit")
-                || starts_with_word(&normalized, "rollback")
-                || starts_with_word(&normalized, "end")
-            {
-                state.inside_transaction = false;
-                state.not_valid_in_block.clear();
-            }
+            track_transaction(&normalized, &mut state);
         }
         results.push(hazards);
     }
     results
+}
+
+fn track_transaction(normalized: &str, state: &mut ScriptState) {
+    // https://www.postgresql.org/docs/18/sql-start-transaction.html
+    if starts_with_word(normalized, "begin") || starts_with_word(normalized, "start transaction") {
+        if !state.inside_transaction {
+            state.before_transaction = Some(state.checks.clone());
+            state.not_valid_in_block.clear();
+        }
+        state.inside_transaction = true;
+        return;
+    }
+    if ["rollback to", "rollback work to", "rollback transaction to"]
+        .iter()
+        .any(|prefix| starts_with_word(normalized, prefix))
+    {
+        // Keep tracking the outer transaction. With no savepoint
+        // snapshots, discard proofs that may have been rolled back.
+        state.checks.clear();
+        return;
+    }
+    let rollback =
+        starts_with_word(normalized, "rollback") || starts_with_word(normalized, "abort");
+    if rollback || starts_with_word(normalized, "commit") || starts_with_word(normalized, "end") {
+        if rollback && let Some(previous) = state.before_transaction.take() {
+            state.checks = previous;
+        }
+        state.inside_transaction = normalized
+            .trim_end_matches(';')
+            .trim_end()
+            .ends_with(" and chain");
+        state.before_transaction = state.inside_transaction.then(|| state.checks.clone());
+        state.not_valid_in_block.clear();
+    }
 }
 
 /// Built-in functions that are VOLATILE in `pg_proc` (PostgreSQL docs:
@@ -354,7 +418,7 @@ fn starts_with_word(normalized: &str, word: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with(';'))
 }
 
-fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Hazard> {
+fn analyze_one(sql: &str, n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Hazard> {
     let mut out = Vec::new();
 
     // Destructive statements: removed data or removed integrity guarantees.
@@ -383,6 +447,14 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
         ));
     }
     if n.contains("drop constraint ") {
+        let name = token_after(n, "drop constraint if exists ")
+            .or_else(|| token_after(n, "drop constraint "));
+        if let (Some(table), Some(constraint)) =
+            (table_identity(n), name.as_deref().and_then(identifier))
+        {
+            state.checks.remove(&(table.clone(), constraint.clone()));
+            state.not_valid_in_block.remove(&(table, constraint));
+        }
         out.push(destructive(
             "drop-constraint",
             "DROP CONSTRAINT removes an integrity guarantee and may drop a backing index.",
@@ -428,18 +500,15 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
         }
     } else if adding_constraint && is_check(n) {
         let valid = !n.contains(" not valid");
-        let table = token_after(n, "alter table ").map(|t| bare_name(&t));
-        let constraint = token_after(n, "add constraint ").map(|c| bare_name(&c));
-        let column = not_null_check_column(n);
-        if let (Some(table), Some(constraint)) = (table.clone(), constraint.clone()) {
-            state
-                .add_checks
-                .insert((table.clone(), constraint), (table.clone(), column.clone()));
+        let constraint = token_after(n, "add constraint ")
+            .as_deref()
+            .and_then(identifier);
+        if let (Some(table), Some(constraint), Some(column)) =
+            (table_identity(n), constraint, not_null_check_column(sql))
+        {
+            state.checks.insert((table, constraint), (column, valid));
         }
         if valid {
-            if let (Some(table), Some(column)) = (table, column.clone()) {
-                state.validated_not_null.insert((table, column));
-            }
             out.push(locking(
                 "constraint-scan",
                 "ADD CHECK without NOT VALID scans the whole table under ACCESS EXCLUSIVE until COMMIT (PostgreSQL ALTER TABLE, Notes).",
@@ -458,37 +527,41 @@ fn analyze_one(n: &str, transactional: bool, state: &mut ScriptState) -> Vec<Haz
     }
 
     if adding_constraint && n.contains(" not valid") && transactional {
-        let table = token_after(n, "alter table ").map(|t| bare_name(&t));
-        let constraint = token_after(n, "add constraint ").map(|c| bare_name(&c));
+        let table = table_identity(n);
+        let constraint = token_after(n, "add constraint ")
+            .as_deref()
+            .and_then(identifier);
         if let (Some(table), Some(constraint)) = (table, constraint) {
             state.not_valid_in_block.insert((table, constraint));
         }
     }
 
-    if n.contains(" validate constraint ") {
-        let constraint =
-            token_after(n, " validate constraint ").map_or_else(String::new, |c| bare_name(&c));
-        let table = token_after(n, "alter table ").map_or_else(String::new, |t| bare_name(&t));
-        if transactional
-            && state
-                .not_valid_in_block
-                .contains(&(table.clone(), constraint.clone()))
-        {
+    if let Some(constraint) = token_after(n, " validate constraint ")
+        .as_deref()
+        .and_then(identifier)
+        && let Some(table) = table_identity(n)
+    {
+        let key = (table, constraint);
+        if transactional && state.not_valid_in_block.contains(&key) {
             out.push(locking(
                 "validate-in-same-transaction",
                 "VALIDATE CONSTRAINT runs in the transaction that added the constraint NOT VALID, so the validation scan runs while ADD CONSTRAINT's lock is still held (ACCESS EXCLUSIVE for CHECK, SHARE ROW EXCLUSIVE for FOREIGN KEY; locks last until the transaction ends, PostgreSQL ALTER TABLE Notes and Explicit Locking). COMMIT between the two.",
             ));
         }
-        if let Some((_, Some(column))) = state.add_checks.remove(&(table.clone(), constraint)) {
-            state.validated_not_null.insert((table, column));
+        if let Some((_, valid)) = state.checks.get_mut(&key) {
+            *valid = true;
         }
     }
 
     if n.contains(" set not null") {
-        let table = token_after(n, "alter table ").map(|t| bare_name(&t));
-        let column = token_after(n, " alter column ").map(|c| bare_name(&c));
+        let table = table_identity(n);
+        let column = token_after(n, " alter column ")
+            .as_deref()
+            .and_then(identifier);
         if let (Some(table), Some(column)) = (table, column)
-            && !state.validated_not_null.contains(&(table, column))
+            && !state.checks.iter().any(|((owner, _), (checked, valid))| {
+                *valid && *owner == table && *checked == column
+            })
         {
             out.push(locking(
                 "not-null-scan",

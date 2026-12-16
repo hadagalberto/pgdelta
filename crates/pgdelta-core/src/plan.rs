@@ -357,6 +357,16 @@ fn plan_impl(
     // Looked up once per plan rather than per change: parsing every view's
     // query for every dropped view made planning quadratic (item 9).
     let drops = DropIndex::new(from, &changes);
+    let creating_views: HashSet<_> = changes
+        .iter()
+        .filter_map(|change| {
+            if let Change::CreateView { view } = change {
+                Some((view.schema.clone(), view.name.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     // Rename hints run before every drop/create: later statements already
     // reference the new names (the hints were applied to the source model).
@@ -570,6 +580,17 @@ fn plan_impl(
                     "drop",
                     qualified(schema, name),
                     format!("DROP TABLE {};", qualified(schema, name)),
+                ));
+            }
+            Change::DetachPartition { partition } => {
+                let object = qualified(&partition.schema, &partition.name);
+                let parent = qualified(&partition.parent_schema, &partition.parent_table);
+                nodes.push(node(
+                    rank::DROP_PARTITION,
+                    format!("detach-partition:{}:{}", partition.schema, partition.name),
+                    "alter",
+                    object.clone(),
+                    format!("ALTER TABLE {parent} DETACH PARTITION {object};"),
                 ));
             }
             Change::DropComment { object } => {
@@ -1054,8 +1075,8 @@ fn plan_impl(
                     }
                     // Views are created in dependency order: a view reading
                     // another view needs that view to exist first.
-                    let view_key = format!("create-view:{schema}.{relation}");
-                    if nodes.iter().any(|n| n.key == view_key) {
+                    let view_key = format!("create-view:{schema}:{relation}");
+                    if creating_views.contains(&(schema, relation)) {
                         after.push(view_key);
                     }
                 }
@@ -1195,24 +1216,14 @@ fn plan_impl(
                     ),
                 ));
             }
-            Change::SetPartitioning {
-                schema,
-                table,
-                partition,
-            } => {
-                let object = qualified(schema, table);
-                let sql = match partition {
-                    Some(partition) => {
-                        format!("ALTER TABLE {object} {}", render_partition_by(partition))
-                    }
-                    None => format!("ALTER TABLE {object} REMOVE PARTITIONING;"),
-                };
-                nodes.push(node(
-                    rank::ALTER,
-                    format!("partitioning:{schema}:{table}"),
-                    "alter",
-                    object,
-                    sql,
+            Change::SetPartitioning { schema, table } => {
+                // Rebuilding storage and moving rows requires a separately
+                // designed data migration (PostgreSQL ALTER TABLE synopsis).
+                return Err(crate::Error::unsupported(
+                    to_desc,
+                    0,
+                    "PostgreSQL cannot change table partitioning in place",
+                    &qualified(schema, table),
                 ));
             }
             Change::CreatePartition { partition } => {
@@ -1910,8 +1921,12 @@ pub fn render_sql(plan: &Plan) -> String {
         env!("CARGO_PKG_VERSION"),
         " migration\n"
     ));
-    out.push_str(&format!("-- from: {}\n", plan.from_desc));
-    out.push_str(&format!("-- to:   {}\n", plan.to_desc));
+    // A source description may contain a line break. PostgreSQL ends a
+    // line comment at CR or LF, so escape both in the SQL header.
+    let from_desc = plan.from_desc.replace('\r', "\\r").replace('\n', "\\n");
+    let to_desc = plan.to_desc.replace('\r', "\\r").replace('\n', "\\n");
+    out.push_str(&format!("-- from: {from_desc}\n"));
+    out.push_str(&format!("-- to:   {to_desc}\n"));
     out.push_str("--\n");
     out.push_str(SCRIPT_HEADER);
     for section in &plan.sections {

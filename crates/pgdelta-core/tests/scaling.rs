@@ -2,9 +2,8 @@
 //!
 //! The generator mirrors the one in the improvement plan: N tables of 12
 //! columns, one index each, a foreign key to the previous table, and a view
-//! on every fifth table. Timings only mean something in an optimised build,
-//! so the tests are `#[ignore]`d and CI runs them with
-//! `cargo test --release -p pgdelta-core --test scaling -- --ignored`.
+//! on every fifth table. The default run checks behavior. CI also sets
+//! `PGDELTA_TEST_TIMINGS=1` in an optimised build to check timings.
 //!
 //! Bounds: a linear ingester gives `t(4000) / t(1000)` close to 4 and a
 //! quadratic one close to 16; the plan accepts anything under 6. The diff
@@ -16,6 +15,15 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use pgdelta_core::{catalog_from_sql, plan};
+
+fn check_timings() -> bool {
+    let enabled = std::env::var("PGDELTA_TEST_TIMINGS").as_deref() == Ok("1");
+    assert!(
+        !enabled || !cfg!(debug_assertions),
+        "PGDELTA_TEST_TIMINGS=1 requires --release"
+    );
+    enabled
+}
 
 fn schema_sql(tables: usize, last_column_type: &str) -> String {
     let mut sql = String::new();
@@ -37,14 +45,6 @@ fn schema_sql(tables: usize, last_column_type: &str) -> String {
     sql
 }
 
-/// Timings of a debug build say nothing about the algorithm.
-fn skip_unoptimised() -> bool {
-    if cfg!(debug_assertions) {
-        eprintln!("skipped: timing tests need an optimised build (--release)");
-    }
-    cfg!(debug_assertions)
-}
-
 /// The best of three runs, to keep a noisy CI runner from failing the
 /// ratio on one slow sample.
 fn best_of_three(mut run: impl FnMut()) -> Duration {
@@ -59,13 +59,20 @@ fn best_of_three(mut run: impl FnMut()) -> Duration {
 }
 
 #[test]
-#[ignore = "timing test: run with --release -- --ignored"]
 fn ingestion_is_near_linear() {
-    if skip_unoptimised() {
-        return;
-    }
     let small = schema_sql(1000, "text");
     let large = schema_sql(4000, "text");
+    if !check_timings() {
+        assert_eq!(
+            catalog_from_sql(&small, "small.sql").unwrap().tables.len(),
+            1000
+        );
+        assert_eq!(
+            catalog_from_sql(&large, "large.sql").unwrap().tables.len(),
+            4000
+        );
+        return;
+    }
     let t_small = best_of_three(|| {
         let catalog = catalog_from_sql(&small, "small.sql").unwrap();
         assert_eq!(catalog.tables.len(), 1000);
@@ -80,11 +87,7 @@ fn ingestion_is_near_linear() {
 }
 
 #[test]
-#[ignore = "timing test: run with --release -- --ignored"]
 fn diff_of_3000_tables_is_fast() {
-    if skip_unoptimised() {
-        return;
-    }
     // Every table changes one column type, so the plan has work for each
     // table, and every fifth table has a view to drop and recreate.
     let from_sql = schema_sql(3000, "text");
@@ -100,5 +103,7 @@ fn diff_of_3000_tables_is_fast() {
         total.saturating_sub(loaded)
     );
     assert_eq!(planned.summary().alters, 3000);
-    assert!(total < Duration::from_secs(3), "diff took {total:?}");
+    if check_timings() {
+        assert!(total < Duration::from_secs(3), "diff took {total:?}");
+    }
 }

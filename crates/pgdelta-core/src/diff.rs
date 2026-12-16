@@ -13,7 +13,7 @@ use crate::model::{
     Catalog, Column, Constraint, ConstraintKind, Deferrable, Extension, Index, PUBLIC_SCHEMA,
     PgTypeKind, Table,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// One modelled difference between two catalogs.
 #[derive(Debug, Clone)]
@@ -247,12 +247,17 @@ pub(crate) enum Change {
         /// The partition.
         partition: crate::model::Partition,
     },
-    /// A partition exists only in the source or must be recreated.
+    /// A partition table exists only in the source.
     DropPartition {
         /// Schema name.
         schema: String,
         /// Partition name.
         name: String,
+    },
+    /// The partition table survives, but changes parent or becomes standalone.
+    DetachPartition {
+        /// The original partition and its parent.
+        partition: crate::model::Partition,
     },
     /// A table became (or stopped being) partitioned.
     SetPartitioning {
@@ -260,8 +265,6 @@ pub(crate) enum Change {
         schema: String,
         /// Table name.
         table: String,
-        /// Desired partitioning (`None` = `REMOVE PARTITIONING`).
-        partition: Option<crate::model::Partitioning>,
     },
 }
 
@@ -526,7 +529,7 @@ pub(crate) fn diff(from: &Catalog, to: &Catalog) -> Vec<Change> {
         });
     }
 
-    diff_objects(from, to, &mut changes);
+    diff_objects(from, to, &recreated_views, &mut changes);
 
     changes
 }
@@ -567,45 +570,56 @@ fn views_to_recreate(from: &Catalog, to: &Catalog) -> BTreeSet<(String, String)>
     // — every view reading one of those views. PostgreSQL records a real
     // dependency for view-on-view reads (including materialized views), so
     // a dependent view blocks DROP VIEW of its source.
-    let mut recreate_views: BTreeSet<(String, String)> = from
-        .views
+    let dropped_routines: BTreeSet<_> = from
+        .routines
         .iter()
-        .filter(|(key, view)| {
-            to.views
+        .filter(|(key, source)| {
+            to.routines
                 .get(key)
-                .is_none_or(|target| !same_view_definition(view, target))
-                || view
-                    .referenced_relations()
-                    .iter()
-                    .any(|relation| changed_tables.contains(relation))
+                .is_none_or(|target| routine_needs_recreate(source, target))
         })
-        .map(|(key, _)| key.clone())
+        .map(|((schema, name, _), _)| (schema.clone(), name.clone()))
         .collect();
-    loop {
-        let mut added = false;
-        for (key, view) in &from.views {
-            if recreate_views.contains(key) {
-                continue;
-            }
-            if view
-                .referenced_relations()
+
+    let mut readers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut recreate_views = BTreeSet::new();
+    let mut pending = VecDeque::new();
+    for (key, view) in &from.views {
+        let relations = view.referenced_relations();
+        if to
+            .views
+            .get(key)
+            .is_none_or(|target| !same_view_definition(view, target))
+            || relations
                 .iter()
-                .any(|relation| recreate_views.contains(relation))
-            {
-                added |= recreate_views.insert(key.clone());
-            }
+                .any(|relation| changed_tables.contains(relation))
+            || (!dropped_routines.is_empty()
+                && !view.referenced_routines().is_disjoint(&dropped_routines))
+        {
+            recreate_views.insert(key.clone());
+            pending.push_back(key);
         }
-        if !added {
-            break;
+        for relation in relations {
+            readers.entry(relation).or_default().push(key);
+        }
+    }
+    while let Some(key) = pending.pop_front() {
+        for &reader in readers.get(key).into_iter().flatten() {
+            if recreate_views.insert(reader.clone()) {
+                pending.push_back(reader);
+            }
         }
     }
     recreate_views
 }
 
 /// Diffs the object collections other than schemas, extensions, tables and indexes.
-fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
-    let recreate_views = views_to_recreate(from, to);
-
+fn diff_objects(
+    from: &Catalog,
+    to: &Catalog,
+    recreate_views: &BTreeSet<(String, String)>,
+    changes: &mut Vec<Change>,
+) {
     // ---- Types -----------------------------------------------------------
     for (key, target) in &to.types {
         match from.types.get(key) {
@@ -648,7 +662,7 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
     }
 
     // ---- Views -----------------------------------------------------------
-    diff_views(from, to, &recreate_views, changes);
+    diff_views(from, to, recreate_views, changes);
 
     // ---- Routines --------------------------------------------------------
     // Routines that must be dropped and recreated lose their comments and
@@ -685,10 +699,16 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
         }
     }
     let recreated = |object: &crate::model::ObjectRef| {
-        matches!(
-            object.kind,
-            crate::model::ObjectKind::Function | crate::model::ObjectKind::Procedure
-        ) && recreated_routines.contains(&object.name)
+        use crate::model::ObjectKind::{Function, MaterializedView, Procedure, Table, View};
+        match object.kind {
+            Function | Procedure => recreated_routines.contains(&object.name),
+            Table | View | MaterializedView => {
+                object.name.split_once('.').is_some_and(|(schema, name)| {
+                    recreate_views.contains(&(schema.to_owned(), name.to_owned()))
+                })
+            }
+            _ => false,
+        }
     };
     for (key, source) in &from.routines {
         if !to.routines.contains_key(key) {
@@ -782,7 +802,7 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
         }
     }
     for object in from.comments.keys() {
-        if !to.comments.contains_key(object) {
+        if !recreated(object) && !to.comments.contains_key(object) {
             changes.push(Change::DropComment {
                 object: object.clone(),
             });
@@ -816,7 +836,7 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
         }
     }
     for (key, source) in &from.grants {
-        if !to.grants.contains_key(key) {
+        if !recreated(&key.0) && !to.grants.contains_key(key) {
             changes.push(Change::DropGrant {
                 object: key.0.clone(),
                 grantee: key.1.clone(),
@@ -833,7 +853,6 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
             changes.push(Change::SetPartitioning {
                 schema: schema.clone(),
                 table: name.clone(),
-                partition: target.partition.clone(),
             });
         }
     }
@@ -843,9 +862,8 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
                 partition: target.clone(),
             }),
             Some(source) if source != target => {
-                changes.push(Change::DropPartition {
-                    schema: key.0.clone(),
-                    name: key.1.clone(),
+                changes.push(Change::DetachPartition {
+                    partition: source.clone(),
                 });
                 changes.push(Change::CreatePartition {
                     partition: target.clone(),
@@ -854,12 +872,18 @@ fn diff_objects(from: &Catalog, to: &Catalog, changes: &mut Vec<Change>) {
             Some(_) => {}
         }
     }
-    for key in from.partitions.keys() {
+    for (key, source) in &from.partitions {
         if !to.partitions.contains_key(key) {
-            changes.push(Change::DropPartition {
-                schema: key.0.clone(),
-                name: key.1.clone(),
-            });
+            if to.tables.contains_key(key) {
+                changes.push(Change::DetachPartition {
+                    partition: source.clone(),
+                });
+            } else {
+                changes.push(Change::DropPartition {
+                    schema: key.0.clone(),
+                    name: key.1.clone(),
+                });
+            }
         }
     }
 }

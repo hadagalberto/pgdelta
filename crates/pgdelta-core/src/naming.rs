@@ -111,7 +111,7 @@ pub fn name_addition(names: &[String]) -> String {
         if buf.len() >= MAX_IDENTIFIER_BYTES {
             // strlcpy(buf + buflen, name, NAMEDATALEN) in the original clips
             // the whole buffer at 63 bytes; mirror that.
-            buf.truncate(MAX_IDENTIFIER_BYTES);
+            buf.truncate(mb_clip(&buf, MAX_IDENTIFIER_BYTES).len());
             break;
         }
     }

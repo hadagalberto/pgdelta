@@ -9,7 +9,8 @@
 
 use crate::naming;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Token, Word};
+use sqlparser::tokenizer::{Location, Token, Word};
+use std::ops::Range;
 
 /// A single SQL statement: its tokens (whitespace stripped) plus
 /// helpers.
@@ -17,17 +18,14 @@ use sqlparser::tokenizer::{Token, Word};
 pub(crate) struct StatementTokens {
     /// The statement's tokens.
     pub tokens: Vec<Token>,
+    /// Byte range of the original statement, without the semicolon.
+    pub range: Range<usize>,
 }
 
 impl StatementTokens {
     /// Best-effort reconstruction of the statement text for diagnostics.
     pub fn text(&self) -> String {
         join_tokens(&self.tokens)
-    }
-
-    /// True when the statement has no tokens (blank).
-    pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
     }
 }
 
@@ -44,9 +42,23 @@ impl StatementTokens {
 pub(crate) fn split_statements(
     sql: &str,
 ) -> Result<Vec<StatementTokens>, sqlparser::tokenizer::TokenizerError> {
-    let mut tokens = Vec::new();
+    let mut statements = Vec::new();
+    let mut current = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
     let mut meta_command_line: Option<u64> = None;
-    let mut at_statement_start = true;
+    let mut location = Location::new(1, 1);
+    let mut chars = sql.char_indices().peekable();
+    let mut offset = |target| {
+        while location < target {
+            match chars.next() {
+                Some((_, '\n')) => location = Location::new(location.line + 1, 1),
+                Some(_) => location.column += 1,
+                None => break,
+            }
+        }
+        chars.peek().map_or(sql.len(), |&(index, _)| index)
+    };
     for tok in
         sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location()?
     {
@@ -57,28 +69,32 @@ pub(crate) fn split_statements(
             continue;
         }
         meta_command_line = None;
-        if at_statement_start && tok.token == Token::Backslash {
+        if current.is_empty() && tok.token == Token::Backslash {
             meta_command_line = Some(tok.span.start.line);
             continue;
         }
-        at_statement_start = tok.token == Token::SemiColon;
-        tokens.push(tok.token);
-    }
-
-    let mut statements = Vec::new();
-    let mut current = Vec::new();
-    for tok in tokens {
-        if tok == Token::SemiColon {
-            statements.push(StatementTokens { tokens: current });
-            current = Vec::new();
+        if tok.token == Token::SemiColon {
+            if !current.is_empty() {
+                statements.push(StatementTokens {
+                    tokens: std::mem::take(&mut current),
+                    range: start..end,
+                });
+            }
         } else {
-            current.push(tok);
+            if current.is_empty() {
+                start = offset(tok.span.start);
+            }
+            end = offset(tok.span.end);
+            current.push(tok.token);
         }
     }
     if !current.is_empty() {
-        statements.push(StatementTokens { tokens: current });
+        statements.push(StatementTokens {
+            tokens: current,
+            range: start..end,
+        });
     }
-    Ok(statements.into_iter().filter(|s| !s.is_empty()).collect())
+    Ok(statements)
 }
 
 /// Maximum supported parenthesis/bracket nesting depth. Deeper input is
@@ -133,7 +149,17 @@ pub(crate) fn join_tokens(tokens: &[Token]) -> String {
         if prev_needs_space && !no_space_before && !no_space_after_prev {
             out.push(' ');
         }
-        let _ = write!(out, "{tok}");
+        match tok {
+            Token::SingleQuotedString(value) => {
+                let _ = write!(out, "'{}'", value.replace('\'', "''"));
+            }
+            Token::Word(word) if word.quote_style == Some('"') => {
+                out.push_str(&naming::quote_ident(&word.value));
+            }
+            _ => {
+                let _ = write!(out, "{tok}");
+            }
+        }
         prev_needs_space = !matches!(
             tok,
             Token::LParen | Token::LBracket | Token::Period | Token::DoubleColon
@@ -460,20 +486,21 @@ impl<'a> Cursor<'a> {
 
 /// Parses a signed integer literal from the current token.
 pub(crate) fn eat_i64(cursor: &mut Cursor) -> Option<i64> {
-    let sign = if matches!(cursor.peek(), Some(Token::Plus)) {
+    let negative = if matches!(cursor.peek(), Some(Token::Plus)) {
         cursor.pos += 1;
-        1i64
+        false
     } else if matches!(cursor.peek(), Some(Token::Minus)) {
         cursor.pos += 1;
-        -1i64
+        true
     } else {
-        1i64
+        false
     };
     match cursor.peek() {
         Some(Token::Number(n, _)) => {
-            let value: i64 = n.parse().ok()?;
+            let magnitude: i128 = n.parse().ok()?;
+            let value = i64::try_from(if negative { -magnitude } else { magnitude }).ok()?;
             cursor.pos += 1;
-            Some(sign * value)
+            Some(value)
         }
         _ => None,
     }

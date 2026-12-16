@@ -73,7 +73,12 @@ pub struct ConnectionSpec {
 /// for an unknown `sslmode` or a string `tokio-postgres` cannot parse. The
 /// message never contains the password.
 pub fn parse_connection(url: &str) -> Result<ConnectionSpec> {
-    let (cleaned, options) = strip_tls_options(url);
+    let (cleaned, options) = strip_tls_options(url).ok_or_else(|| {
+        Error::Serialization(format!(
+            "invalid connection string {}",
+            crate::source::redact(url)
+        ))
+    })?;
     let mut mode = TlsMode::Prefer;
     let mut root_cert = None;
     for (key, value) in options {
@@ -127,13 +132,19 @@ pub fn parse_connection(url: &str) -> Result<ConnectionSpec> {
 
 /// Removes `sslmode`, `sslrootcert` and `ssl` from a connection string and
 /// returns them with their (percent-decoded) values.
-fn strip_tls_options(url: &str) -> (String, Vec<(String, String)>) {
+fn strip_tls_options(url: &str) -> Option<(String, Vec<(String, String)>)> {
     const KEYS: [&str; 3] = ["sslmode", "sslrootcert", "ssl"];
     let mut options = Vec::new();
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        let Some((base, query)) = url.split_once('?') else {
-            return (url.to_owned(), options);
+        let authority_start = url.find("://")? + 3;
+        let host_start = url[authority_start..]
+            .find('@')
+            .map_or(authority_start, |i| authority_start + i + 1);
+        let Some(query_start) = url[host_start..].find('?').map(|i| host_start + i) else {
+            return Some((url.to_owned(), options));
         };
+        let base = &url[..query_start];
+        let query = &url[query_start + 1..];
         let mut kept = Vec::new();
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -149,26 +160,30 @@ fn strip_tls_options(url: &str) -> (String, Vec<(String, String)>) {
         } else {
             format!("{base}?{}", kept.join("&"))
         };
-        return (cleaned, options);
+        return Some((cleaned, options));
     }
-    // key=value form. Values with spaces must be quoted in libpq syntax;
-    // the TLS keys pgdelta strips never need that.
     let mut kept = Vec::new();
-    for token in url.split_whitespace() {
-        match token.split_once('=') {
-            Some((key, value)) if KEYS.contains(&key.to_ascii_lowercase().as_str()) => {
-                options.push((
-                    key.to_ascii_lowercase(),
-                    value.trim_matches('\'').to_owned(),
-                ));
+    for (key, value, setting) in crate::source::keyword_value_settings(url)? {
+        let key = key.to_ascii_lowercase();
+        if KEYS.contains(&key.as_str()) {
+            let raw = value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+                .unwrap_or(value);
+            let mut decoded = String::with_capacity(raw.len());
+            let mut chars = raw.chars();
+            while let Some(ch) = chars.next() {
+                decoded.push(if ch == '\\' { chars.next()? } else { ch });
             }
-            _ => kept.push(token),
+            options.push((key, decoded));
+        } else {
+            kept.push(setting);
         }
     }
-    (kept.join(" "), options)
+    Some((kept.join(" "), options))
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
